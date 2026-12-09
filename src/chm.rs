@@ -69,12 +69,17 @@ impl ChmFile {
 		let dir_bytes = read_at(&mut file, itsf.dir_offset, ITSP_V1_LEN)?;
 		let itsp = parse_itsp(&dir_bytes)?;
 		let directory = Directory::new(itsf.dir_offset, &itsp);
-		let decompressor = Self::load_decompressor(&mut file, &itsf, &directory)?;
+		let decompressor = Self::load_decompressor(&mut file, file_len, &itsf, &directory)?;
 		Ok(Self { file, file_len, data_offset: itsf.data_offset, directory, decompressor })
 	}
 
 	/// Try to load the `MSCompressed` decompression machinery. Returns `Ok(None)` if the file has no compressed section.
-	fn load_decompressor(file: &mut File, itsf: &ItsfHeader, dir: &Directory) -> Result<Option<Decompressor>> {
+	fn load_decompressor(
+		file: &mut File,
+		file_len: u64,
+		itsf: &ItsfHeader,
+		dir: &Directory,
+	) -> Result<Option<Decompressor>> {
 		// The three control entries are themselves stored uncompressed; anything else
 		// means the file does not describe a section we can decode.
 		let (Some(rt_entry), Some(cn_entry), Some(lzxc_entry)) = (
@@ -89,7 +94,15 @@ impl ChmFile {
 		if rt_entry.length < LZXC_RESET_TABLE_LEN as u64 || lzxc_entry.length < LZXC_MIN_LEN as u64 {
 			return Ok(None);
 		}
-		let rt_buf = read_at(file, itsf.data_offset + rt_entry.start, LZXC_RESET_TABLE_LEN)?;
+		// The reset table's stored length is what bounds the block offsets read into memory
+		// below, so it must describe bytes the file actually holds, as `read` requires of
+		// any uncompressed entry. Otherwise a corrupt length lets the block count request a
+		// buffer of tens of gigabytes.
+		let rt_start = itsf.data_offset.checked_add(rt_entry.start).ok_or(ChmError::Overflow)?;
+		if rt_start.checked_add(rt_entry.length).ok_or(ChmError::Overflow)? > file_len {
+			return Err(ChmError::BadResetTable);
+		}
+		let rt_buf = read_at(file, rt_start, LZXC_RESET_TABLE_LEN)?;
 		let Ok(reset_table) = parse_lzxc_reset_table(&rt_buf) else { return Ok(None) };
 		let lzxc_buf = read_at(file, itsf.data_offset + lzxc_entry.start, LZXC_MIN_LEN)?;
 		let Ok(ctl) = parse_lzxc_control_data(&lzxc_buf) else { return Ok(None) };
@@ -200,4 +213,114 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
 	file.seek(SeekFrom::Start(offset))?;
 	file.read_exact(&mut buf)?;
 	Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+	#![allow(clippy::cast_possible_truncation)]
+
+	use std::{fs, path::PathBuf, process};
+
+	use super::*;
+	use crate::format::{ITSP_V1_LEN, PMGL_HEADER_LEN};
+
+	const BLOCK_LEN: usize = 0x200;
+	const CONTROL_DATA_AT: u64 = 0;
+	const RESET_TABLE_AT: u64 = LZXC_MIN_LEN as u64;
+
+	/// Append `value` as a cword: big-endian base 128, high bit set on all but the last byte.
+	fn push_cword(out: &mut Vec<u8>, mut value: u64) {
+		let mut groups = vec![(value & 0x7f) as u8];
+		value >>= 7;
+		while value != 0 {
+			groups.push((value & 0x7f) as u8 | 0x80);
+			value >>= 7;
+		}
+		out.extend(groups.iter().rev());
+	}
+
+	fn push_entry(out: &mut Vec<u8>, path: &str, start: u64, length: u64) {
+		push_cword(out, path.len() as u64);
+		out.extend_from_slice(path.as_bytes());
+		push_cword(out, u64::from(SPACE_UNCOMPRESSED));
+		push_cword(out, start);
+		push_cword(out, length);
+	}
+
+	/// A CHM whose only contents are the `MSCompressed` control entries: control data, then
+	/// a reset table claiming `block_count` blocks with `reset_table_len` as its stored
+	/// length, then an empty compressed stream.
+	// `itsf` and `itsp` are the format's own names for the two headers.
+	#[allow(clippy::similar_names)]
+	fn control_entries_only(block_count: u32, reset_table_len: u64) -> Vec<u8> {
+		let dir_offset = ITSF_V3_LEN;
+		let data_offset = dir_offset + ITSP_V1_LEN + BLOCK_LEN;
+
+		let mut itsf = vec![0u8; ITSF_V3_LEN];
+		itsf[0..4].copy_from_slice(b"ITSF");
+		itsf[4..8].copy_from_slice(&3u32.to_le_bytes());
+		itsf[8..12].copy_from_slice(&(ITSF_V3_LEN as u32).to_le_bytes());
+		itsf[0x48..0x50].copy_from_slice(&(dir_offset as u64).to_le_bytes());
+		itsf[0x50..0x58].copy_from_slice(&((ITSP_V1_LEN + BLOCK_LEN) as u64).to_le_bytes());
+		itsf[0x58..0x60].copy_from_slice(&(data_offset as u64).to_le_bytes());
+
+		let mut itsp = vec![0u8; ITSP_V1_LEN];
+		itsp[0..4].copy_from_slice(b"ITSP");
+		itsp[4..8].copy_from_slice(&1u32.to_le_bytes());
+		itsp[8..12].copy_from_slice(&(ITSP_V1_LEN as u32).to_le_bytes());
+		itsp[0x10..0x14].copy_from_slice(&(BLOCK_LEN as u32).to_le_bytes());
+		itsp[0x1c..0x20].copy_from_slice(&(-1i32).to_le_bytes());
+		itsp[0x20..0x24].copy_from_slice(&0i32.to_le_bytes());
+
+		let mut data = vec![0u8; LZXC_MIN_LEN];
+		data[4..8].copy_from_slice(b"LZXC");
+		data[8..12].copy_from_slice(&2u32.to_le_bytes());
+		data[0x0c..0x10].copy_from_slice(&2u32.to_le_bytes());
+		data[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+		data[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+		let mut reset_table = vec![0u8; LZXC_RESET_TABLE_LEN];
+		reset_table[0..4].copy_from_slice(&2u32.to_le_bytes());
+		reset_table[4..8].copy_from_slice(&block_count.to_le_bytes());
+		reset_table[0x0c..0x10].copy_from_slice(&(LZXC_RESET_TABLE_LEN as u32).to_le_bytes());
+		reset_table[0x20..0x28].copy_from_slice(&0x8000u64.to_le_bytes());
+		data.extend_from_slice(&reset_table);
+		// The offset of the first block, which starts the stream.
+		data.extend_from_slice(&0u64.to_le_bytes());
+		let content_at = data.len() as u64;
+
+		let mut entries = Vec::new();
+		push_entry(&mut entries, PATH_CONTENT, content_at, 0);
+		push_entry(&mut entries, PATH_CONTROL_DATA, CONTROL_DATA_AT, LZXC_MIN_LEN as u64);
+		push_entry(&mut entries, PATH_RESET_TABLE, RESET_TABLE_AT, reset_table_len);
+		let mut pmgl = vec![0u8; BLOCK_LEN];
+		pmgl[0..4].copy_from_slice(b"PMGL");
+		pmgl[4..8].copy_from_slice(&((BLOCK_LEN - PMGL_HEADER_LEN - entries.len()) as u32).to_le_bytes());
+		pmgl[0x10..0x14].copy_from_slice(&(-1i32).to_le_bytes());
+		pmgl[PMGL_HEADER_LEN..PMGL_HEADER_LEN + entries.len()].copy_from_slice(&entries);
+
+		[itsf, itsp, pmgl, data].concat()
+	}
+
+	fn open_bytes(name: &str, bytes: &[u8]) -> Result<ChmFile> {
+		let path: PathBuf = std::env::temp_dir().join(format!("libchm-{name}-{}.chm", process::id()));
+		fs::write(&path, bytes).unwrap();
+		let chm = ChmFile::open(&path);
+		fs::remove_file(&path).unwrap();
+		chm
+	}
+
+	#[test]
+	fn control_entries_inside_the_file_load_the_decompressor() {
+		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
+		let chm = open_bytes("reset-table-in-file", &control_entries_only(1, len)).unwrap();
+		assert!(chm.has_compression());
+	}
+
+	#[test]
+	fn reset_table_running_past_the_file_end_is_refused() {
+		// u32::MAX blocks need 32 GiB of offsets, which a stored length of 1 TiB would
+		// allow; the file holds a few hundred bytes.
+		let bytes = control_entries_only(u32::MAX, 1 << 40);
+		assert!(matches!(open_bytes("reset-table-past-end", &bytes), Err(ChmError::BadResetTable)));
+	}
 }

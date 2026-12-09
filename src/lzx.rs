@@ -408,11 +408,12 @@ impl<'a> Bits<'a> {
 		self.left -= n;
 	}
 
-	/// Read `n` bits. `n` must be in 1..=16; reading zero bits would shift by the full
-	/// width of the buffer.
+	/// Read `n` bits. `n` must be in 1..=17; reading zero bits would shift by the full
+	/// width of the buffer. 17 is the most extra bits a match offset carries, read whole
+	/// in verbatim blocks once the window is 512 KiB or larger.
 	#[inline]
 	fn read(&mut self, n: i32) -> u32 {
-		debug_assert!((1..=16).contains(&n), "Bits::read out of range: {n}");
+		debug_assert!((1..=17).contains(&n), "Bits::read out of range: {n}");
 		self.ensure(n);
 		let v = self.peek(n);
 		self.remove(n);
@@ -778,6 +779,19 @@ mod tests {
 		assert_eq!(bits.read(4), 0xF);
 		assert_eq!(bits.read(8), 0x00);
 		assert_eq!(bits.read(4), 0xF);
+	}
+
+	#[test]
+	fn bits_reads_17_bits_at_once() {
+		let mut bits = Bits::new(&[0xFF, 0xFF, 0x00, 0x80]);
+		assert_eq!(bits.read(17), 0x1_FFFF);
+		assert_eq!(bits.read(15), 0);
+	}
+
+	#[test]
+	fn verbatim_offset_reads_all_17_extra_bits_of_the_top_slots() {
+		let mut bits = Bits::new(&[0xFF, 0xFF, 0xFF, 0xFF]);
+		assert_eq!(read_match_offset(&mut bits, 50, None).unwrap(), POSITION_BASE[50] - 2 + 0x1_FFFF);
 	}
 
 	#[test]
