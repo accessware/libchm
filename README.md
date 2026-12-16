@@ -1,6 +1,6 @@
 # libchm
 
-Pure-Rust reader for CHM (Compiled HTML Help) archives, including LZX decompression. No unsafe code, no C dependencies.
+Pure-Rust reader for CHM (Compiled HTML Help) archives, including LZX decompression.
 
 ## Installation
 
