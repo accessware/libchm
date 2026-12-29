@@ -232,7 +232,9 @@ pub fn parse_cword(buf: &[u8], offset: usize, kind: BlockKind) -> Result<(u64, u
 }
 
 /// Parse a cword-length-prefixed path from `buf` at `offset`. Returns `(path, new_offset)`.
-fn parse_path(buf: &[u8], offset: usize, kind: BlockKind) -> Result<(String, usize)> {
+///
+/// Paths should be UTF-8, but some compilers wrote them in a legacy code page.
+fn parse_path(buf: &[u8], offset: usize, kind: BlockKind) -> Result<(&[u8], usize)> {
 	let (path_len, pos) = parse_cword(buf, offset, kind)?;
 	if path_len > MAX_PATH_LEN as u64 {
 		return Err(ChmError::PathTooLong);
@@ -240,7 +242,7 @@ fn parse_path(buf: &[u8], offset: usize, kind: BlockKind) -> Result<(String, usi
 	let path_len = usize::try_from(path_len).map_err(|_| ChmError::Overflow)?;
 	let end = pos.checked_add(path_len).ok_or(ChmError::Overflow)?;
 	let bytes = buf.get(pos..end).ok_or_else(|| kind.malformed())?;
-	Ok((String::from_utf8(bytes.to_vec())?, end))
+	Ok((bytes, end))
 }
 
 /// Parse one PMGL entry from `buf` starting at byte `offset`. Returns `(entry, new_offset)`.
@@ -251,11 +253,12 @@ pub fn parse_pmgl_entry(buf: &[u8], offset: usize) -> Result<(PmglEntry, usize)>
 	let (start, pos) = parse_cword(buf, pos, kind)?;
 	let (length, pos) = parse_cword(buf, pos, kind)?;
 	let space = u8::try_from(space).map_err(|_| ChmError::BadPmgl)?;
+	let path = String::from_utf8_lossy(path).into_owned();
 	Ok((PmglEntry { path, space, start, length }, pos))
 }
 
 /// Parse one PMGI entry (key + child block index) from `buf` at `offset`. Returns `(key, child_block, new_offset)`.
-pub fn parse_pmgi_entry(buf: &[u8], offset: usize) -> Result<(String, i32, usize)> {
+pub fn parse_pmgi_entry(buf: &[u8], offset: usize) -> Result<(&[u8], i32, usize)> {
 	let kind = BlockKind::Pmgi;
 	let (key, pos) = parse_path(buf, offset, kind)?;
 	let (child, pos) = parse_cword(buf, pos, kind)?;
@@ -460,9 +463,9 @@ mod tests {
 	}
 
 	#[test]
-	fn pmgl_entry_rejects_non_utf8_path() {
-		let buf = [2u8, 0xff, 0xfe, 0x00, 0x00, 0x00];
-		assert!(matches!(parse_pmgl_entry(&buf, 0), Err(ChmError::Utf8(_))));
+	fn pmgl_entry_replaces_what_is_not_utf8_in_a_path() {
+		let buf = [3u8, b'/', 0xff, b'a', 0x00, 0x00, 0x00];
+		assert_eq!(parse_pmgl_entry(&buf, 0).unwrap().0.path, "/\u{FFFD}a");
 	}
 
 	#[test]
@@ -471,7 +474,7 @@ mod tests {
 		buf.extend_from_slice(b"/a/");
 		buf.push(0x05);
 		let (key, child, pos) = parse_pmgi_entry(&buf, 0).unwrap();
-		assert_eq!(key, "/a/");
+		assert_eq!(key, b"/a/");
 		assert_eq!(child, 5);
 		assert_eq!(pos, buf.len());
 	}

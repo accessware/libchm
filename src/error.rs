@@ -41,6 +41,8 @@ pub enum ChmError {
 	#[error("entry path exceeds maximum length")]
 	PathTooLong,
 	/// An entry path is not valid UTF-8.
+	///
+	/// No longer returned: such a path is decoded with replacement characters instead.
 	#[error("invalid UTF-8 in entry path")]
 	Utf8(#[from] string::FromUtf8Error),
 	/// A block/offset calculation would overflow the target integer type.

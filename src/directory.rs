@@ -70,7 +70,8 @@ pub enum EntryCategory {
 /// A single entry in a CHM archive's directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-	/// The entry's path within the archive, as stored in the directory.
+	/// The entry's path within the archive, as stored in the directory. Anything in it that is not
+	/// UTF-8 is replaced with U+FFFD.
 	pub path: String,
 	/// The entry's uncompressed length in bytes.
 	pub length: u64,
@@ -141,8 +142,8 @@ fn classify_category(path: &str) -> EntryCategory {
 ///
 /// Comparing lowercased bytes lazily matches what the reference implementation gets from
 /// `strcasecmp`, without allocating a lowercased copy of either side.
-fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
-	a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+fn cmp_ignore_ascii_case(a: &[u8], b: &[u8]) -> Ordering {
+	a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase))
 }
 
 /// Whether `path` begins with `prefix`, ignoring ASCII case.
@@ -189,19 +190,35 @@ impl Directory {
 
 	/// Find an entry by exact path (case-insensitive).
 	pub fn find(&self, file: &mut File, path: &str) -> Result<Entry> {
+		if let Some(entry) = self.find_indexed(file, path)? {
+			return Ok(entry);
+		}
+		// The index is sorted by stored bytes, which a replacement character no longer has, so a
+		// name that was not UTF-8 may only turn up in a full scan.
+		if path.contains(char::REPLACEMENT_CHARACTER) {
+			let entries = self.enumerate(file, None, EntrySel::ALL)?;
+			if let Some(entry) = entries.into_iter().find(|entry| entry.path.eq_ignore_ascii_case(path)) {
+				return Ok(entry);
+			}
+		}
+		Err(ChmError::NotFound(path.to_owned()))
+	}
+
+	/// Find an entry by descending the index. Returns `Ok(None)` if the leaf it leads to lacks `path`.
+	fn find_indexed(&self, file: &mut File, path: &str) -> Result<Option<Entry>> {
 		let mut buf = vec![0u8; self.block_len];
 		let mut cur = self.index_root;
 		for _ in 0..MAX_INDEX_DEPTH {
 			self.fetch_block(file, cur, &mut buf)?;
 			if buf.starts_with(b"PMGL") {
-				return self.scan_pmgl(&buf, path)?.ok_or_else(|| ChmError::NotFound(path.to_owned()));
+				return self.scan_pmgl(&buf, path);
 			}
 			if !buf.starts_with(b"PMGI") {
 				return Err(ChmError::BadPmgl);
 			}
 			cur = self.descend_pmgi(&buf, path)?;
 			if cur < 0 {
-				return Err(ChmError::NotFound(path.to_owned()));
+				return Ok(None);
 			}
 		}
 		// Deeper than any real directory, so the index blocks must reference each other.
@@ -232,7 +249,7 @@ impl Directory {
 		while pos < end {
 			let (key, child, next_pos) = parse_pmgi_entry(buf, pos)?;
 			// Keys are sorted, so the last key not past the target owns the subtree.
-			if cmp_ignore_ascii_case(&key, target) == Ordering::Greater {
+			if cmp_ignore_ascii_case(key, target.as_bytes()) == Ordering::Greater {
 				return Ok(last_child);
 			}
 			last_child = child;
@@ -286,11 +303,12 @@ mod tests {
 	const BLOCK_LEN: usize = 64;
 
 	/// One leaf block holding a single file entry, chained to `next`.
-	fn leaf(name: &str, next: i32) -> Vec<u8> {
+	fn leaf(name: impl AsRef<[u8]>, next: i32) -> Vec<u8> {
+		let name = name.as_ref();
 		let mut block = vec![0u8; BLOCK_LEN];
 		block[..4].copy_from_slice(b"PMGL");
 		let mut entry = vec![u8::try_from(name.len()).unwrap()];
-		entry.extend_from_slice(name.as_bytes());
+		entry.extend_from_slice(name);
 		// Space, start, and length, each a one byte encoded integer.
 		entry.extend_from_slice(&[0, 0, 0]);
 		let free = BLOCK_LEN - PMGL_HEADER_LEN - entry.len();
@@ -300,16 +318,50 @@ mod tests {
 		block
 	}
 
-	/// Enumerate leaf blocks written to a real file, since that is what `enumerate` reads.
-	fn enumerate_blocks(test: &str, blocks: &[Vec<u8>]) -> Result<Vec<String>> {
+	/// One index block mapping each key to a child block.
+	fn index(children: &[(&[u8], u8)]) -> Vec<u8> {
+		let mut block = b"PMGI\0\0\0\0".to_vec();
+		for (key, child) in children {
+			block.push(u8::try_from(key.len()).unwrap());
+			block.extend_from_slice(key);
+			block.push(*child);
+		}
+		let free = u32::try_from(BLOCK_LEN - block.len()).unwrap();
+		block[4..8].copy_from_slice(&free.to_le_bytes());
+		block.resize(BLOCK_LEN, 0);
+		block
+	}
+
+	/// Write directory blocks to a real file, since that is what `Directory` reads. The last block is the root.
+	fn with_blocks<T>(test: &str, blocks: &[Vec<u8>], check: impl FnOnce(&Directory, &mut File) -> T) -> T {
 		let path = std::env::temp_dir().join(format!("libchm-{test}-{}.bin", std::process::id()));
 		let mut file = File::create(&path).unwrap();
 		file.write_all(&blocks.concat()).unwrap();
 		drop(file);
-		let dir = Directory { dir_offset: 0, block_len: BLOCK_LEN, index_root: 0, index_head: 0 };
-		let result = dir.enumerate(&mut File::open(&path).unwrap(), None, EntrySel::ALL);
+		let index_root = i32::try_from(blocks.len()).unwrap() - 1;
+		let dir = Directory { dir_offset: 0, block_len: BLOCK_LEN, index_root, index_head: 0 };
+		let result = check(&dir, &mut File::open(&path).unwrap());
 		std::fs::remove_file(&path).unwrap();
-		result.map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+		result
+	}
+
+	fn enumerate_blocks(test: &str, blocks: &[Vec<u8>]) -> Result<Vec<String>> {
+		let entries = with_blocks(test, blocks, |dir, file| dir.enumerate(file, None, EntrySel::ALL))?;
+		Ok(entries.into_iter().map(|entry| entry.path).collect())
+	}
+
+	#[test]
+	fn a_name_that_is_not_utf8_hides_nothing() {
+		// 0xFF sorts after the replacement character it is decoded to, so the index alone would
+		// send a lookup of the decoded name to the first leaf.
+		let blocks = [leaf("/a", 1), leaf(b"/\xffb", -1), index(&[(b"/a", 0), (b"/\xffb", 1)])];
+		assert_eq!(enumerate_blocks("not-utf8", &blocks).unwrap(), ["/a", "/\u{FFFD}b"]);
+		with_blocks("not-utf8-find", &blocks, |dir, file| {
+			for name in ["/a", "/\u{FFFD}b"] {
+				assert_eq!(dir.find(file, name).unwrap().path, name);
+			}
+			assert!(matches!(dir.find(file, "/\u{FFFD}c"), Err(ChmError::NotFound(_))));
+		});
 	}
 
 	// HTML Help Workshop splits a full leaf by moving its upper half to a new block at the end
@@ -381,16 +433,16 @@ mod tests {
 
 	#[test]
 	fn case_insensitive_ordering_matches_a_lowercased_comparison() {
-		assert_eq!(cmp_ignore_ascii_case("ABC", "abc"), Ordering::Equal);
-		assert_eq!(cmp_ignore_ascii_case("/Index.HTML", "/index.html"), Ordering::Equal);
-		assert_eq!(cmp_ignore_ascii_case("/a", "/b"), Ordering::Less);
-		assert_eq!(cmp_ignore_ascii_case("/B", "/a"), Ordering::Greater);
+		assert_eq!(cmp_ignore_ascii_case(b"ABC", b"abc"), Ordering::Equal);
+		assert_eq!(cmp_ignore_ascii_case(b"/Index.HTML", b"/index.html"), Ordering::Equal);
+		assert_eq!(cmp_ignore_ascii_case(b"/a", b"/b"), Ordering::Less);
+		assert_eq!(cmp_ignore_ascii_case(b"/B", b"/a"), Ordering::Greater);
 		// A prefix sorts before the longer string that extends it.
-		assert_eq!(cmp_ignore_ascii_case("/a", "/ab"), Ordering::Less);
+		assert_eq!(cmp_ignore_ascii_case(b"/a", b"/ab"), Ordering::Less);
 		// Lowercasing both sides moves the boundary: underscore (0x5F) sorts after a raw
 		// uppercase 'A' (0x41) but before the lowercase 'a' (0x61) it is compared against.
-		assert_eq!(cmp_ignore_ascii_case("_", "A"), Ordering::Less);
-		assert_eq!(cmp_ignore_ascii_case("_", "a"), Ordering::Less);
+		assert_eq!(cmp_ignore_ascii_case(b"_", b"A"), Ordering::Less);
+		assert_eq!(cmp_ignore_ascii_case(b"_", b"a"), Ordering::Less);
 	}
 
 	#[test]
