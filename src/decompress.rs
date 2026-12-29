@@ -105,7 +105,7 @@ impl Decompressor {
 		let reset_blkcount = blocks_between_resets(ctl.reset_interval, reset_table.block_len)?;
 		// Keeping the compressed stream inside the file bounds every per-block read below
 		// by a length the file can actually back.
-		let cn_abs_start = data_offset + cn_unit_start;
+		let cn_abs_start = data_offset.checked_add(cn_unit_start).ok_or(ChmError::Overflow)?;
 		let stream_end = cn_abs_start.checked_add(reset_table.compressed_len).ok_or(ChmError::Overflow)?;
 		if stream_end > file.metadata()?.len() {
 			return Err(ChmError::BadResetTable);
