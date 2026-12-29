@@ -1,6 +1,6 @@
 [package]
 name = "libchm"
-version = "0.3.2"
+version = "0.4.0"
 description = "Pure-Rust reader for CHM (Compiled HTML Help) archives, with LZX decompression."
 edition = "2024"
 rust-version = "1.87"
