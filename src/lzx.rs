@@ -337,6 +337,11 @@ impl LzxState {
 			}
 			self.window_posn += this_run as u32;
 		}
+		// Decoding symbols looks ahead past the end of the input, but a frame that needed those
+		// bits was cut short, and what they decoded to is not the archive's data.
+		if bits.overran() {
+			return Err(LzxError::IllegalData);
+		}
 		// A window_posn of zero means the run ended exactly on the wraparound.
 		let final_pos = if self.window_posn == 0 { ws } else { self.window_posn as usize };
 		let src_start = final_pos.checked_sub(out_len).ok_or(LzxError::DataFormat)?;
@@ -354,16 +359,24 @@ struct Bits<'a> {
 	left: i32,
 	src: &'a [u8],
 	pos: usize,
+	/// How many of the bits in `buf` were made up because the input had run out.
+	padding: i32,
 }
 
 impl<'a> Bits<'a> {
 	const fn new(src: &'a [u8]) -> Self {
-		Self { buf: 0, left: 0, src, pos: 0 }
+		Self { buf: 0, left: 0, src, pos: 0, padding: 0 }
 	}
 
 	const fn reinit(&mut self) {
 		self.buf = 0;
 		self.left = 0;
+		self.padding = 0;
+	}
+
+	/// Whether bits past the end of the input have been consumed, rather than only looked at.
+	const fn overran(&self) -> bool {
+		self.padding > self.left
 	}
 
 	const fn skip_byte(&mut self) {
@@ -376,6 +389,7 @@ impl<'a> Bits<'a> {
 		while self.left < n {
 			if self.pos + 1 >= self.src.len() {
 				if self.pos >= self.src.len() {
+					self.padding += 16;
 					self.left += 16;
 					continue;
 				}
@@ -887,5 +901,81 @@ mod tests {
 		let src = wp.wrapping_sub(match_offset) & mask;
 		assert_eq!(window[src], 0xAA);
 		assert_eq!(window[(src + 1) & mask], 0xBB);
+	}
+
+	/// Packs bits the way LZX reads them: most significant first, into little-endian words.
+	#[derive(Default)]
+	struct BitWriter {
+		bits: Vec<bool>,
+	}
+
+	impl BitWriter {
+		fn put(&mut self, value: u32, count: u32) {
+			self.bits.extend((0..count).rev().map(|i| (value >> i) & 1 != 0));
+		}
+
+		fn finish(self) -> Vec<u8> {
+			self.bits
+				.chunks(16)
+				.flat_map(|word| {
+					let word = word.iter().enumerate().fold(0u16, |acc, (i, &bit)| acc | (u16::from(bit) << (15 - i)));
+					word.to_le_bytes()
+				})
+				.collect()
+		}
+
+		/// A pretree with two one-bit codes: 0 for symbol 16, which turns a zero length into
+		/// one, and 1 for symbol 18, a run of 20 to 51 zero lengths.
+		fn put_pretree(&mut self) {
+			for sym in 0..20 {
+				self.put(u32::from(sym == 16 || sym == 18), 4);
+			}
+		}
+
+		fn put_zero_lengths(&mut self, runs: &[u32]) {
+			for run in runs {
+				self.put(1, 1);
+				self.put(run - 20, 5);
+			}
+		}
+	}
+
+	/// One frame coded as a verbatim block whose only symbols are the literals 0 and 1, every
+	/// one of them a 1.
+	fn frame_of_ones() -> Vec<u8> {
+		let mut out = BitWriter::default();
+		out.put(0, 1);
+		out.put(u32::from(BLOCKTYPE_VERBATIM), 3);
+		out.put(0x8000, 24);
+		// Literals: one-bit codes for 0 and 1, and none for the other 254.
+		out.put_pretree();
+		out.put(0, 2);
+		out.put_zero_lengths(&[51, 51, 51, 51, 50]);
+		// The 240 match symbols of a 32 KiB window, then the 249 lengths, all unused.
+		out.put_pretree();
+		out.put_zero_lengths(&[51, 51, 51, 51, 36]);
+		out.put_pretree();
+		out.put_zero_lengths(&[51, 51, 51, 51, 45]);
+		for _ in 0..0x8000 {
+			out.put(1, 1);
+		}
+		out.finish()
+	}
+
+	#[test]
+	fn a_frame_that_uses_all_its_input_decodes() {
+		let mut output = vec![0u8; 0x8000];
+		LzxState::new(15).unwrap().decompress(&frame_of_ones(), &mut output).unwrap();
+		assert!(output.iter().all(|&b| b == 1));
+	}
+
+	#[test]
+	fn a_frame_cut_short_is_refused() {
+		let input = frame_of_ones();
+		let mut output = vec![0u8; 0x8000];
+		for len in [input.len() / 2, input.len() - 2] {
+			let result = LzxState::new(15).unwrap().decompress(&input[..len], &mut output);
+			assert!(matches!(result, Err(LzxError::IllegalData)));
+		}
 	}
 }
