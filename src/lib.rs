@@ -26,8 +26,8 @@
 //! # Selecting entries
 //!
 //! [`EntrySel`] filters enumeration by namespace category (`NORMAL`, `SPECIAL`, `META`)
-//! and by kind (`FILES`, `DIRS`). An entry matches only if the selector names both its
-//! category and its kind, so use [`EntrySel::ALL`] for everything, or combine flags:
+//! and by kind (`FILES`, `DIRS`). Naming only one of the two leaves the other open. Use
+//! [`EntrySel::ALL`] for everything, or combine flags:
 //!
 //! ```no_run
 //! # use libchm::{ChmFile, EntrySel};

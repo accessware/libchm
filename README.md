@@ -38,7 +38,7 @@ let bytes = chm.read(&entry)?;
 
 ### Selecting entries
 
-`EntrySel` is a bitflag that filters by category (`NORMAL`, `SPECIAL`, `META`) and kind (`FILES`, `DIRS`). An entry matches only when the selector names both its category and its kind, so `EntrySel::NORMAL` alone yields nothing. Use `EntrySel::ALL` to get everything, or combine flags:
+`EntrySel` is a bitflag that filters by category (`NORMAL`, `SPECIAL`, `META`) and kind (`FILES`, `DIRS`). Naming only one of the two leaves the other open, so `EntrySel::NORMAL` alone gives ordinary files and directories. Use `EntrySel::ALL` to get everything, or combine flags:
 
 ```rust
 // Ordinary content files, skipping directories and CHM-internal metadata.
