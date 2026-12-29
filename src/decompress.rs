@@ -5,10 +5,7 @@
 //! block *n* means replaying every block since the last reset point; a small cache of
 //! decoded blocks keeps sequential reads from replaying the same work.
 
-use std::{
-	fs::File,
-	io::{self, Read, Seek, SeekFrom},
-};
+use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::{
 	error::{ChmError, Result},
@@ -83,13 +80,13 @@ fn blocks_between_resets(reset_interval: u32, block_len: u64) -> Result<u64> {
 impl Decompressor {
 	/// Build a decompressor for the `MSCompressed` section.
 	///
-	/// `rt_entry_len` is the stored length of the reset-table entry, which bounds how many
+	/// Both starts are offsets into the archive. `rt_entry_len` is the stored length of the reset-table entry, which bounds how many
 	/// block offsets the table can legitimately contain.
-	pub fn new(
-		file: &mut File,
-		data_offset: u64,
-		cn_unit_start: u64,
-		rt_unit_start: u64,
+	pub fn new<R: Read + Seek>(
+		reader: &mut R,
+		archive_len: u64,
+		cn_abs_start: u64,
+		rt_abs_start: u64,
 		rt_entry_len: u64,
 		reset_table: &LzxcResetTable,
 		ctl: &LzxcControlData,
@@ -105,12 +102,11 @@ impl Decompressor {
 		let reset_blkcount = blocks_between_resets(ctl.reset_interval, reset_table.block_len)?;
 		// Keeping the compressed stream inside the file bounds every per-block read below
 		// by a length the file can actually back.
-		let cn_abs_start = data_offset.checked_add(cn_unit_start).ok_or(ChmError::Overflow)?;
 		let stream_end = cn_abs_start.checked_add(reset_table.compressed_len).ok_or(ChmError::Overflow)?;
-		if stream_end > file.metadata()?.len() {
+		if stream_end > archive_len {
 			return Err(ChmError::BadResetTable);
 		}
-		let block_offsets = read_block_offsets(file, data_offset + rt_unit_start, rt_entry_len, reset_table)?;
+		let block_offsets = read_block_offsets(reader, rt_abs_start, rt_entry_len, reset_table)?;
 		Ok(Self {
 			cn_abs_start,
 			block_offsets,
@@ -130,7 +126,7 @@ impl Decompressor {
 	}
 
 	/// Read and decode one block, adding it to the cache.
-	fn decode_one(&mut self, file: &mut File, block: u64) -> Result<()> {
+	fn decode_one<R: Read + Seek>(&mut self, reader: &mut R, block: u64) -> Result<()> {
 		let idx = usize::try_from(block).map_err(|_| ChmError::Overflow)?;
 		let (Some(&start), Some(&end)) = (self.block_offsets.get(idx), self.block_offsets.get(idx + 1)) else {
 			return Err(ChmError::BadResetTable);
@@ -139,8 +135,8 @@ impl Decompressor {
 		let clen = usize::try_from(clen).map_err(|_| ChmError::Overflow)?;
 		self.compressed.clear();
 		self.compressed.resize(clen, 0);
-		file.seek(SeekFrom::Start(self.cn_abs_start + start))?;
-		file.read_exact(&mut self.compressed)?;
+		reader.seek(SeekFrom::Start(self.cn_abs_start + start))?;
+		reader.read_exact(&mut self.compressed)?;
 		let mut decompressed = vec![0u8; self.block_len];
 		self.lzx.decompress(&self.compressed, &mut decompressed)?;
 		self.cache.insert(block, decompressed);
@@ -150,7 +146,7 @@ impl Decompressor {
 
 	/// Decompress `block` into the cache, replaying any predecessor blocks in the same
 	/// reset window first (LZX carries state across blocks).
-	fn decompress_block(&mut self, file: &mut File, block: u64) -> Result<()> {
+	fn decompress_block<R: Read + Seek>(&mut self, reader: &mut R, block: u64) -> Result<()> {
 		let window_start = block - block % self.reset_blkcount;
 		// If the last block decoded already sits inside this reset window, resume from it
 		// rather than replaying the whole window.
@@ -167,13 +163,13 @@ impl Decompressor {
 			}
 			// Every predecessor must still be decoded to advance the LZX window and match
 			// offsets, even when its output is already cached and will be overwritten.
-			self.decode_one(file, b)?;
+			self.decode_one(reader, b)?;
 		}
 		Ok(())
 	}
 
 	/// Read `len` bytes from the compressed address space starting at `start`.
-	pub fn read(&mut self, file: &mut File, start: u64, len: u64) -> Result<Vec<u8>> {
+	pub fn read<R: Read + Seek>(&mut self, reader: &mut R, start: u64, len: u64) -> Result<Vec<u8>> {
 		let end = start.checked_add(len).ok_or(ChmError::Overflow)?;
 		if end > self.uncompressed_len() {
 			return Err(ChmError::BadResetTable);
@@ -191,7 +187,7 @@ impl Decompressor {
 			let remaining = usize::try_from(end - pos).unwrap_or(usize::MAX);
 			let avail = (self.block_len - offset).min(remaining);
 			if !self.cache.contains(block) {
-				self.decompress_block(file, block)?;
+				self.decompress_block(reader, block)?;
 			}
 			let data = self.cache.get(block).ok_or(ChmError::NoCompression)?;
 			result.try_reserve(avail).map_err(io::Error::from)?;
@@ -207,8 +203,8 @@ impl Decompressor {
 /// The table is read once so that decoding a block does not need a pair of seeks per
 /// predecessor. A trailing entry holding the total compressed length is appended, which
 /// lets callers derive every block's length by subtracting adjacent entries.
-fn read_block_offsets(
-	file: &mut File,
+fn read_block_offsets<R: Read + Seek>(
+	reader: &mut R,
 	rt_abs_start: u64,
 	rt_entry_len: u64,
 	reset_table: &LzxcResetTable,
@@ -224,8 +220,8 @@ fn read_block_offsets(
 	}
 	let count = usize::try_from(block_count).map_err(|_| ChmError::Overflow)?;
 	let mut raw = vec![0u8; usize::try_from(table_len).map_err(|_| ChmError::Overflow)?];
-	file.seek(SeekFrom::Start(rt_abs_start + table_offset))?;
-	file.read_exact(&mut raw)?;
+	reader.seek(SeekFrom::Start(rt_abs_start + table_offset))?;
+	reader.read_exact(&mut raw)?;
 	let mut offsets = Vec::with_capacity(count + 1);
 	for chunk in raw.chunks_exact(8) {
 		offsets.push(u64::from_le_bytes(chunk.try_into().unwrap()));
@@ -242,6 +238,8 @@ fn read_block_offsets(
 #[cfg(test)]
 mod tests {
 	#![allow(clippy::cast_possible_truncation)]
+
+	use std::io::Cursor;
 
 	use super::*;
 
@@ -292,17 +290,6 @@ mod tests {
 
 	const FRAME: usize = 0x8000;
 
-	/// Write `bytes` to a temporary file and hand it to `check`, since that is what the decompressor reads.
-	fn with_file<T>(test: &str, bytes: &[u8], check: impl FnOnce(&mut File) -> T) -> T {
-		let path = std::env::temp_dir().join(format!("libchm-{test}-{}.bin", std::process::id()));
-		std::fs::write(&path, bytes).unwrap();
-		let mut file = File::open(&path).unwrap();
-		let result = check(&mut file);
-		drop(file);
-		std::fs::remove_file(&path).unwrap();
-		result
-	}
-
 	fn decompressor(block_offsets: Vec<u64>, block_len: usize, window_bits: u8) -> Decompressor {
 		Decompressor {
 			cn_abs_start: 0,
@@ -329,13 +316,12 @@ mod tests {
 		let bad = stream.len() as u64;
 		stream.extend_from_slice(&[0; 32]);
 		let end = stream.len() as u64;
-		with_file("failed-read", &stream, |file| {
-			let mut decomp = decompressor(vec![0, second, bad, end, end], FRAME, 16);
-			let frame = FRAME as u64;
-			assert_eq!(decomp.read(file, 0, 4).unwrap(), b"aaaa");
-			assert!(decomp.read(file, 2 * frame, 4).is_err());
-			assert_eq!(decomp.read(file, frame, 4).unwrap(), b"bbbb");
-		});
+		let archive = &mut Cursor::new(stream);
+		let mut decomp = decompressor(vec![0, second, bad, end, end], FRAME, 16);
+		let frame = FRAME as u64;
+		assert_eq!(decomp.read(archive, 0, 4).unwrap(), b"aaaa");
+		assert!(decomp.read(archive, 2 * frame, 4).is_err());
+		assert_eq!(decomp.read(archive, frame, 4).unwrap(), b"bbbb");
 	}
 
 	#[test]
@@ -343,8 +329,6 @@ mod tests {
 		// Half a million empty 2 MiB blocks claim 1 TiB. Reserving that would abort the process
 		// rather than return, so the first block must be what fails.
 		let mut decomp = decompressor(vec![0; (1 << 19) + 1], 1 << 21, 21);
-		with_file("claimed-length", &[], |file| {
-			assert!(matches!(decomp.read(file, 0, 1 << 40), Err(ChmError::Lzx(_))));
-		});
+		assert!(matches!(decomp.read(&mut Cursor::new([]), 0, 1 << 40), Err(ChmError::Lzx(_))));
 	}
 }

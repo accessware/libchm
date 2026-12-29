@@ -29,18 +29,22 @@ const SPACE_UNCOMPRESSED: u8 = 0;
 const SPACE_COMPRESSED: u8 = 1;
 
 /// A parsed CHM archive that supports entry lookup, enumeration, and reading.
-pub struct ChmFile {
-	file: File,
-	file_len: u64,
+///
+/// The archive is read from `R`, which is a [`File`] when it comes from [`ChmFile::open`]. Use
+/// [`ChmFile::from_reader`] for anything else that can seek, such as a [`Cursor`](std::io::Cursor)
+/// over bytes in memory.
+pub struct ChmFile<R = File> {
+	reader: R,
+	len: u64,
 	data_offset: u64,
 	directory: Directory,
 	decompressor: Option<Decompressor>,
 }
 
-impl fmt::Debug for ChmFile {
+impl<R> fmt::Debug for ChmFile<R> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("ChmFile")
-			.field("file_len", &self.file_len)
+			.field("len", &self.len)
 			.field("data_offset", &self.data_offset)
 			.field("compressed", &self.decompressor.is_some())
 			.finish_non_exhaustive()
@@ -52,40 +56,58 @@ impl ChmFile {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the file cannot be opened, has an invalid CHM header, or the directory structure is malformed.
+	/// Returns an error if the file cannot be opened, or any error [`ChmFile::from_reader`] would return.
+	pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+		Self::from_reader(File::open(path)?)
+	}
+}
+
+impl<R: Read + Seek> ChmFile<R> {
+	/// Read a CHM archive from `reader`, which must hold it from its very start to its end.
+	///
+	/// Reads are few and large, so `reader` does not need buffering.
+	///
+	/// ```no_run
+	/// # fn main() -> libchm::Result<()> {
+	/// # let bytes: Vec<u8> = Vec::new();
+	/// use std::io::Cursor;
+	///
+	/// let mut chm = libchm::ChmFile::from_reader(Cursor::new(bytes))?;
+	/// let page = chm.read_path("/index.html")?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	///
+	/// # Errors
+	///
+	/// Returns an error if reading fails, the CHM header is invalid, or the directory structure is malformed.
 	// `itsf` and `itsp` are the format's own names for the two headers.
 	#[allow(clippy::similar_names)]
-	pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-		let mut file = File::open(path)?;
-		let file_len = file.metadata()?.len();
-		if file_len < ITSF_V2_LEN as u64 {
+	pub fn from_reader(mut reader: R) -> Result<Self> {
+		let len = reader.seek(SeekFrom::End(0))?;
+		if len < ITSF_V2_LEN as u64 {
 			return Err(ChmError::BadItsf);
 		}
 		// V2 headers are shorter than V3, so read whichever the file can supply and let
 		// the parser decide which layout it is looking at.
-		let header_len = ITSF_V3_LEN.min(usize::try_from(file_len).unwrap_or(usize::MAX));
-		let header_bytes = read_at(&mut file, 0, header_len)?;
+		let header_len = ITSF_V3_LEN.min(usize::try_from(len).unwrap_or(usize::MAX));
+		let header_bytes = read_at(&mut reader, 0, header_len)?;
 		let itsf = parse_itsf(&header_bytes)?;
-		let dir_bytes = read_at(&mut file, itsf.dir_offset, ITSP_V1_LEN)?;
+		let dir_bytes = read_at(&mut reader, itsf.dir_offset, ITSP_V1_LEN)?;
 		let itsp = parse_itsp(&dir_bytes)?;
 		let directory = Directory::new(itsf.dir_offset, &itsp);
-		let decompressor = Self::load_decompressor(&mut file, file_len, &itsf, &directory)?;
-		Ok(Self { file, file_len, data_offset: itsf.data_offset, directory, decompressor })
+		let decompressor = Self::load_decompressor(&mut reader, len, &itsf, &directory)?;
+		Ok(Self { reader, len, data_offset: itsf.data_offset, directory, decompressor })
 	}
 
 	/// Try to load the `MSCompressed` decompression machinery. Returns `Ok(None)` if the file has no compressed section.
-	fn load_decompressor(
-		file: &mut File,
-		file_len: u64,
-		itsf: &ItsfHeader,
-		dir: &Directory,
-	) -> Result<Option<Decompressor>> {
+	fn load_decompressor(reader: &mut R, len: u64, itsf: &ItsfHeader, dir: &Directory) -> Result<Option<Decompressor>> {
 		// The three control entries are themselves stored uncompressed; anything else
 		// means the file does not describe a section we can decode.
 		let (Some(rt_entry), Some(cn_entry), Some(lzxc_entry)) = (
-			find_uncompressed(file, dir, PATH_RESET_TABLE)?,
-			find_uncompressed(file, dir, PATH_CONTENT)?,
-			find_uncompressed(file, dir, PATH_CONTROL_DATA)?,
+			find_uncompressed(reader, dir, PATH_RESET_TABLE)?,
+			find_uncompressed(reader, dir, PATH_CONTENT)?,
+			find_uncompressed(reader, dir, PATH_CONTROL_DATA)?,
 		) else {
 			return Ok(None);
 		};
@@ -99,23 +121,16 @@ impl ChmFile {
 		// any uncompressed entry. Otherwise a corrupt length lets the block count request a
 		// buffer of tens of gigabytes.
 		let rt_start = itsf.data_offset.checked_add(rt_entry.start).ok_or(ChmError::Overflow)?;
-		if rt_start.checked_add(rt_entry.length).ok_or(ChmError::Overflow)? > file_len {
+		if rt_start.checked_add(rt_entry.length).ok_or(ChmError::Overflow)? > len {
 			return Err(ChmError::BadResetTable);
 		}
-		let rt_buf = read_at(file, rt_start, LZXC_RESET_TABLE_LEN)?;
+		let rt_buf = read_at(reader, rt_start, LZXC_RESET_TABLE_LEN)?;
 		let Ok(reset_table) = parse_lzxc_reset_table(&rt_buf) else { return Ok(None) };
 		let lzxc_start = itsf.data_offset.checked_add(lzxc_entry.start).ok_or(ChmError::Overflow)?;
-		let lzxc_buf = read_at(file, lzxc_start, LZXC_MIN_LEN)?;
+		let lzxc_buf = read_at(reader, lzxc_start, LZXC_MIN_LEN)?;
 		let Ok(ctl) = parse_lzxc_control_data(&lzxc_buf) else { return Ok(None) };
-		let decomp = Decompressor::new(
-			file,
-			itsf.data_offset,
-			cn_entry.start,
-			rt_entry.start,
-			rt_entry.length,
-			&reset_table,
-			&ctl,
-		)?;
+		let cn_start = itsf.data_offset.checked_add(cn_entry.start).ok_or(ChmError::Overflow)?;
+		let decomp = Decompressor::new(reader, len, cn_start, rt_start, rt_entry.length, &reset_table, &ctl)?;
 		Ok(Some(decomp))
 	}
 
@@ -125,7 +140,7 @@ impl ChmFile {
 	///
 	/// Returns [`ChmError::NotFound`] if no entry with that path exists.
 	pub fn find(&mut self, path: &str) -> Result<Entry> {
-		self.directory.find(&mut self.file, path)
+		self.directory.find(&mut self.reader, path)
 	}
 
 	/// Read an entire entry into memory.
@@ -143,15 +158,15 @@ impl ChmFile {
 				let end = offset.checked_add(entry.length).ok_or(ChmError::Overflow)?;
 				// Check before allocating, so a corrupt length cannot request a huge buffer
 				// that the read would only then fail to fill.
-				if end > self.file_len {
+				if end > self.len {
 					return Err(ChmError::BadPmgl);
 				}
 				let len = usize::try_from(entry.length).map_err(|_| ChmError::Overflow)?;
-				read_at(&mut self.file, offset, len)
+				read_at(&mut self.reader, offset, len)
 			}
 			SPACE_COMPRESSED => {
 				let decomp = self.decompressor.as_mut().ok_or(ChmError::NoCompression)?;
-				decomp.read(&mut self.file, entry.start, entry.length)
+				decomp.read(&mut self.reader, entry.start, entry.length)
 			}
 			_ => Err(ChmError::NoCompression),
 		}
@@ -174,7 +189,7 @@ impl ChmFile {
 	///
 	/// Returns an error if the directory structure cannot be read.
 	pub fn entries(&mut self, sel: EntrySel) -> Result<Vec<Entry>> {
-		self.directory.enumerate(&mut self.file, None, sel)
+		self.directory.enumerate(&mut self.reader, None, sel)
 	}
 
 	/// Enumerate entries whose path starts with `prefix`, matching `sel`.
@@ -183,7 +198,7 @@ impl ChmFile {
 	///
 	/// Returns an error if the directory structure cannot be read.
 	pub fn entries_in(&mut self, prefix: &str, sel: EntrySel) -> Result<Vec<Entry>> {
-		self.directory.enumerate(&mut self.file, Some(prefix), sel)
+		self.directory.enumerate(&mut self.reader, Some(prefix), sel)
 	}
 
 	/// Whether the archive has a usable `MSCompressed` section.
@@ -200,8 +215,8 @@ impl ChmFile {
 ///
 /// The `MSCompressed` control entries must be stored uncompressed, since they are what
 /// tells us how to decompress everything else.
-fn find_uncompressed(file: &mut File, dir: &Directory, path: &str) -> Result<Option<Entry>> {
-	match dir.find(file, path) {
+fn find_uncompressed<R: Read + Seek>(reader: &mut R, dir: &Directory, path: &str) -> Result<Option<Entry>> {
+	match dir.find(reader, path) {
 		Ok(entry) if entry.is_compressed() => Ok(None),
 		Ok(entry) => Ok(Some(entry)),
 		Err(ChmError::NotFound(_)) => Ok(None),
@@ -209,10 +224,10 @@ fn find_uncompressed(file: &mut File, dir: &Directory, path: &str) -> Result<Opt
 	}
 }
 
-fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, len: usize) -> Result<Vec<u8>> {
 	let mut buf = vec![0u8; len];
-	file.seek(SeekFrom::Start(offset))?;
-	file.read_exact(&mut buf)?;
+	reader.seek(SeekFrom::Start(offset))?;
+	reader.read_exact(&mut buf)?;
 	Ok(buf)
 }
 
@@ -220,7 +235,7 @@ fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
 mod tests {
 	#![allow(clippy::cast_possible_truncation)]
 
-	use std::{fs, path::PathBuf, process};
+	use std::io::Cursor;
 
 	use super::*;
 	use crate::format::{ITSP_V1_LEN, PMGL_HEADER_LEN};
@@ -304,19 +319,10 @@ mod tests {
 		[itsf, itsp, pmgl, data].concat()
 	}
 
-	fn open_bytes(name: &str, bytes: &[u8]) -> Result<ChmFile> {
-		let path: PathBuf = std::env::temp_dir().join(format!("libchm-{name}-{}.chm", process::id()));
-		fs::write(&path, bytes).unwrap();
-		let chm = ChmFile::open(&path);
-		fs::remove_file(&path).unwrap();
-		chm
-	}
-
 	#[test]
 	fn control_entries_inside_the_file_load_the_decompressor() {
 		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
-		let chm =
-			open_bytes("reset-table-in-file", &control_entries_only(1, len, CONTROL_DATA_AT, CONTENT_AT)).unwrap();
+		let chm = ChmFile::from_reader(Cursor::new(control_entries_only(1, len, CONTROL_DATA_AT, CONTENT_AT))).unwrap();
 		assert!(chm.has_compression());
 	}
 
@@ -325,20 +331,20 @@ mod tests {
 		// u32::MAX blocks need 32 GiB of offsets, which a stored length of 1 TiB would
 		// allow; the file holds a few hundred bytes.
 		let bytes = control_entries_only(u32::MAX, 1 << 40, CONTROL_DATA_AT, CONTENT_AT);
-		assert!(matches!(open_bytes("reset-table-past-end", &bytes), Err(ChmError::BadResetTable)));
+		assert!(matches!(ChmFile::from_reader(Cursor::new(bytes)), Err(ChmError::BadResetTable)));
 	}
 
 	#[test]
 	fn control_data_start_that_overflows_is_refused() {
 		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
 		let bytes = control_entries_only(1, len, u64::MAX, CONTENT_AT);
-		assert!(matches!(open_bytes("control-data-overflow", &bytes), Err(ChmError::Overflow)));
+		assert!(matches!(ChmFile::from_reader(Cursor::new(bytes)), Err(ChmError::Overflow)));
 	}
 
 	#[test]
 	fn content_start_that_overflows_is_refused() {
 		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
 		let bytes = control_entries_only(1, len, CONTROL_DATA_AT, u64::MAX);
-		assert!(matches!(open_bytes("content-overflow", &bytes), Err(ChmError::Overflow)));
+		assert!(matches!(ChmFile::from_reader(Cursor::new(bytes)), Err(ChmError::Overflow)));
 	}
 }

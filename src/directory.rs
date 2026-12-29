@@ -4,7 +4,6 @@
 use std::{
 	cmp::Ordering,
 	collections::HashSet,
-	fs::File,
 	io::{Read, Seek, SeekFrom},
 };
 
@@ -172,13 +171,13 @@ impl Directory {
 		}
 	}
 
-	fn fetch_block(&self, file: &mut File, idx: i32, buf: &mut [u8]) -> Result<()> {
+	fn fetch_block<R: Read + Seek>(&self, reader: &mut R, idx: i32, buf: &mut [u8]) -> Result<()> {
 		if idx < 0 {
 			return Err(ChmError::BadPmgl);
 		}
 		let offset = self.dir_offset + u64::from(idx.cast_unsigned()) * self.block_len as u64;
-		file.seek(SeekFrom::Start(offset))?;
-		file.read_exact(buf)?;
+		reader.seek(SeekFrom::Start(offset))?;
+		reader.read_exact(buf)?;
 		Ok(())
 	}
 
@@ -189,14 +188,14 @@ impl Directory {
 	}
 
 	/// Find an entry by exact path (case-insensitive).
-	pub fn find(&self, file: &mut File, path: &str) -> Result<Entry> {
-		if let Some(entry) = self.find_indexed(file, path)? {
+	pub fn find<R: Read + Seek>(&self, reader: &mut R, path: &str) -> Result<Entry> {
+		if let Some(entry) = self.find_indexed(reader, path)? {
 			return Ok(entry);
 		}
 		// The index is sorted by stored bytes, which a replacement character no longer has, so a
 		// name that was not UTF-8 may only turn up in a full scan.
 		if path.contains(char::REPLACEMENT_CHARACTER) {
-			let entries = self.enumerate(file, None, EntrySel::ALL)?;
+			let entries = self.enumerate(reader, None, EntrySel::ALL)?;
 			if let Some(entry) = entries.into_iter().find(|entry| entry.path.eq_ignore_ascii_case(path)) {
 				return Ok(entry);
 			}
@@ -205,11 +204,11 @@ impl Directory {
 	}
 
 	/// Find an entry by descending the index. Returns `Ok(None)` if the leaf it leads to lacks `path`.
-	fn find_indexed(&self, file: &mut File, path: &str) -> Result<Option<Entry>> {
+	fn find_indexed<R: Read + Seek>(&self, reader: &mut R, path: &str) -> Result<Option<Entry>> {
 		let mut buf = vec![0u8; self.block_len];
 		let mut cur = self.index_root;
 		for _ in 0..MAX_INDEX_DEPTH {
-			self.fetch_block(file, cur, &mut buf)?;
+			self.fetch_block(reader, cur, &mut buf)?;
 			if buf.starts_with(b"PMGL") {
 				return self.scan_pmgl(&buf, path);
 			}
@@ -259,7 +258,7 @@ impl Directory {
 	}
 
 	/// Walk all PMGL leaf blocks and return matching entries.
-	pub fn enumerate(&self, file: &mut File, prefix: Option<&str>, sel: EntrySel) -> Result<Vec<Entry>> {
+	pub fn enumerate<R: Read + Seek>(&self, reader: &mut R, prefix: Option<&str>, sel: EntrySel) -> Result<Vec<Entry>> {
 		// Directory paths are stored with a trailing slash, so `/a` and `/a/` select the
 		// same subtree.
 		let prefix = prefix.map(|p| if p.is_empty() || p.ends_with('/') { p.to_owned() } else { format!("{p}/") });
@@ -273,7 +272,7 @@ impl Directory {
 			if !seen.insert(cur) {
 				return Err(ChmError::BadPmgl);
 			}
-			self.fetch_block(file, cur, &mut buf)?;
+			self.fetch_block(reader, cur, &mut buf)?;
 			let header = parse_pmgl(&buf)?;
 			let end = self.used_end(header.free_space, ChmError::BadPmgl)?;
 			let mut pos = PMGL_HEADER_LEN;
@@ -296,7 +295,7 @@ impl Directory {
 
 #[cfg(test)]
 mod tests {
-	use std::io::Write as _;
+	use std::io::Cursor;
 
 	use super::*;
 
@@ -332,21 +331,16 @@ mod tests {
 		block
 	}
 
-	/// Write directory blocks to a real file, since that is what `Directory` reads. The last block is the root.
-	fn with_blocks<T>(test: &str, blocks: &[Vec<u8>], check: impl FnOnce(&Directory, &mut File) -> T) -> T {
-		let path = std::env::temp_dir().join(format!("libchm-{test}-{}.bin", std::process::id()));
-		let mut file = File::create(&path).unwrap();
-		file.write_all(&blocks.concat()).unwrap();
-		drop(file);
+	/// A directory over `blocks`, the last of which is the root, and the reader to use with it.
+	fn directory(blocks: &[Vec<u8>]) -> (Directory, Cursor<Vec<u8>>) {
 		let index_root = i32::try_from(blocks.len()).unwrap() - 1;
 		let dir = Directory { dir_offset: 0, block_len: BLOCK_LEN, index_root, index_head: 0 };
-		let result = check(&dir, &mut File::open(&path).unwrap());
-		std::fs::remove_file(&path).unwrap();
-		result
+		(dir, Cursor::new(blocks.concat()))
 	}
 
-	fn enumerate_blocks(test: &str, blocks: &[Vec<u8>]) -> Result<Vec<String>> {
-		let entries = with_blocks(test, blocks, |dir, file| dir.enumerate(file, None, EntrySel::ALL))?;
+	fn enumerate_blocks(blocks: &[Vec<u8>]) -> Result<Vec<String>> {
+		let (dir, mut reader) = directory(blocks);
+		let entries = dir.enumerate(&mut reader, None, EntrySel::ALL)?;
 		Ok(entries.into_iter().map(|entry| entry.path).collect())
 	}
 
@@ -355,13 +349,12 @@ mod tests {
 		// 0xFF sorts after the replacement character it is decoded to, so the index alone would
 		// send a lookup of the decoded name to the first leaf.
 		let blocks = [leaf("/a", 1), leaf(b"/\xffb", -1), index(&[(b"/a", 0), (b"/\xffb", 1)])];
-		assert_eq!(enumerate_blocks("not-utf8", &blocks).unwrap(), ["/a", "/\u{FFFD}b"]);
-		with_blocks("not-utf8-find", &blocks, |dir, file| {
-			for name in ["/a", "/\u{FFFD}b"] {
-				assert_eq!(dir.find(file, name).unwrap().path, name);
-			}
-			assert!(matches!(dir.find(file, "/\u{FFFD}c"), Err(ChmError::NotFound(_))));
-		});
+		assert_eq!(enumerate_blocks(&blocks).unwrap(), ["/a", "/\u{FFFD}b"]);
+		let (dir, mut reader) = directory(&blocks);
+		for name in ["/a", "/\u{FFFD}b"] {
+			assert_eq!(dir.find(&mut reader, name).unwrap().path, name);
+		}
+		assert!(matches!(dir.find(&mut reader, "/\u{FFFD}c"), Err(ChmError::NotFound(_))));
 	}
 
 	// HTML Help Workshop splits a full leaf by moving its upper half to a new block at the end
@@ -369,13 +362,13 @@ mod tests {
 	#[test]
 	fn a_leaf_chain_may_run_out_of_file_order() {
 		let blocks = [leaf("/a", 2), leaf("/c", -1), leaf("/b", 1)];
-		assert_eq!(enumerate_blocks("order", &blocks).unwrap(), ["/a", "/b", "/c"]);
+		assert_eq!(enumerate_blocks(&blocks).unwrap(), ["/a", "/b", "/c"]);
 	}
 
 	#[test]
 	fn a_leaf_chain_that_loops_is_refused() {
 		let blocks = [leaf("/a", 1), leaf("/b", 0)];
-		assert!(matches!(enumerate_blocks("loop", &blocks), Err(ChmError::BadPmgl)));
+		assert!(matches!(enumerate_blocks(&blocks), Err(ChmError::BadPmgl)));
 	}
 
 	#[test]
