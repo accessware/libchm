@@ -84,6 +84,8 @@ pub struct LzxState {
 	window: Vec<u8>,
 	window_size: u32,
 	window_posn: u32,
+	/// Whether the window has been filled since the last reset, so that all of it is history.
+	window_full: bool,
 	offsets: Offsets,
 	main_elements: u16,
 	header_read: bool,
@@ -123,6 +125,7 @@ impl LzxState {
 			window: vec![0u8; window_size as usize],
 			window_size,
 			window_posn: 0,
+			window_full: false,
 			offsets: Offsets::new(),
 			main_elements,
 			header_read: false,
@@ -147,8 +150,8 @@ impl LzxState {
 
 	/// Return the stream to its initial state, as required at every LZX reset interval.
 	///
-	/// The window contents are deliberately left alone: nothing can reference them until
-	/// they have been rewritten, because `window_posn` restarts at zero.
+	/// The window contents are deliberately left alone: `decode_matches` refuses a match that
+	/// reaches back past the reset, so nothing can reference them until they are rewritten.
 	pub fn reset(&mut self) {
 		self.offsets = Offsets::new();
 		self.header_read = false;
@@ -158,6 +161,7 @@ impl LzxState {
 		self.intel_curpos = 0;
 		self.intel_started = false;
 		self.window_posn = 0;
+		self.window_full = false;
 		self.maintree_len.fill(0);
 		self.length_len.fill(0);
 	}
@@ -311,7 +315,10 @@ impl LzxState {
 			togo -= this_run as i32;
 			self.block_remaining -= this_run as u32;
 			// Wrap to the start of the window; a run may not straddle the wraparound.
-			self.window_posn &= self.window_size - 1;
+			if self.window_posn == self.window_size {
+				self.window_posn = 0;
+				self.window_full = true;
+			}
 			let wp = self.window_posn as usize;
 			if wp + this_run > ws {
 				return Err(LzxError::DataFormat);
@@ -326,7 +333,15 @@ impl LzxState {
 						aligned: (self.block_type == BLOCKTYPE_ALIGNED)
 							.then_some((&self.aligned_table[..], &self.aligned_len[..])),
 					};
-					decode_matches(&mut bits, &mut self.window, wp, this_run, ws, &mut self.offsets, &trees)?;
+					decode_matches(
+						&mut bits,
+						&mut self.window,
+						wp,
+						this_run,
+						self.window_full,
+						&mut self.offsets,
+						&trees,
+					)?;
 				}
 				BLOCKTYPE_UNCOMPRESSED => {
 					let raw = input.get(bits.pos..bits.pos + this_run).ok_or(LzxError::IllegalData)?;
@@ -605,8 +620,9 @@ fn read_lens(
 
 /// Decode `this_run` bytes of literals and matches into `window` starting at `wp`.
 ///
-/// `window_size` is a power of two, so the window index wraps with a mask rather than a
-/// division. `wp + this_run <= window_size` is guaranteed by the caller.
+/// The window size is a power of two, so the window index wraps with a mask rather than a
+/// division. `wp + this_run <= window.len()` is guaranteed by the caller. `window_full` says
+/// whether the bytes from `wp` on were written since the last reset, and so may be matched.
 // Remaining casts are bounded by construction:
 //   - main_element < LZX_NUM_CHARS (256) when cast to u8
 //   - aligned_bits < LZX_ALIGNED_MAXSYMBOLS (8) when cast to u32
@@ -616,10 +632,11 @@ fn decode_matches(
 	window: &mut [u8],
 	mut wp: usize,
 	mut this_run: usize,
-	window_size: usize,
+	window_full: bool,
 	offsets: &mut Offsets,
 	trees: &Trees,
 ) -> Result<(), LzxError> {
+	let window_size = window.len();
 	let window_mask = window_size - 1;
 	while this_run > 0 {
 		let main_element = bits.read_huffsym(
@@ -663,7 +680,8 @@ fn decode_matches(
 			}
 		};
 		let match_offset = match_offset as usize;
-		if match_offset == 0 || match_offset > window_size {
+		let history = if window_full { window_size } else { wp };
+		if match_offset == 0 || match_offset > history {
 			return Err(LzxError::IllegalData);
 		}
 		// A match may not run past the end of the window.
@@ -708,6 +726,8 @@ fn read_match_offset(bits: &mut Bits, slot: usize, aligned: Option<(&[u16], &[u8
 #[cfg(test)]
 mod tests {
 	#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+
+	use std::iter::{once, repeat_n};
 
 	use super::*;
 
@@ -977,5 +997,45 @@ mod tests {
 			let result = LzxState::new(15).unwrap().decompress(&input[..len], &mut output);
 			assert!(matches!(result, Err(LzxError::IllegalData)));
 		}
+	}
+
+	/// One frame coded as a verbatim block with two one-bit symbols: 0 for the literal 0xFF, and
+	/// 1 for a two-byte match at the most recent offset, which starts out as 1.
+	fn frame_of_literals_and_matches(symbols: impl Iterator<Item = u32>) -> Vec<u8> {
+		let mut out = BitWriter::default();
+		out.put(0, 1);
+		out.put(u32::from(BLOCKTYPE_VERBATIM), 3);
+		out.put(0x8000, 24);
+		out.put_pretree();
+		out.put_zero_lengths(&[51, 51, 51, 51, 51]);
+		out.put(0, 1);
+		out.put_pretree();
+		out.put(0, 1);
+		out.put_zero_lengths(&[51, 51, 51, 51, 35]);
+		out.put_pretree();
+		out.put_zero_lengths(&[51, 51, 51, 51, 45]);
+		for symbol in symbols {
+			out.put(symbol, 1);
+		}
+		out.finish()
+	}
+
+	#[test]
+	fn a_match_may_reach_back_to_the_start_of_the_stream() {
+		let input = frame_of_literals_and_matches(repeat_n(0, 2).chain(repeat_n(1, 0x3FFF)));
+		let mut output = vec![0u8; 0x8000];
+		LzxState::new(15).unwrap().decompress(&input, &mut output).unwrap();
+		assert!(output.iter().all(|&b| b == 0xFF));
+	}
+
+	#[test]
+	fn a_match_from_before_the_last_reset_is_refused() {
+		let mut state = LzxState::new(15).unwrap();
+		let mut output = vec![0u8; 0x8000];
+		state.decompress(&frame_of_ones(), &mut output).unwrap();
+		state.reset();
+		// The window still ends with a byte of the frame above, which this must not pick up.
+		let input = frame_of_literals_and_matches(once(1).chain(repeat_n(0, 0x7FFE)));
+		assert!(matches!(state.decompress(&input, &mut output), Err(LzxError::IllegalData)));
 	}
 }
