@@ -47,6 +47,28 @@ let pages = chm.entries(EntrySel::NORMAL | EntrySel::FILES)?;
 let images = chm.entries_in("/images", EntrySel::NORMAL | EntrySel::FILES)?;
 ```
 
+### Title and language
+
+`system` returns the archive's title, language, first page and contents file. The text is in a legacy code page, so it comes as bytes unless you enable the `encoding_rs` feature:
+
+```rust
+// cargo add libchm --features encoding_rs
+let info = chm.system()?;
+if let Some(title) = info.title() {
+    println!("{title}");
+}
+```
+
+### Other sources and large entries
+
+`ChmFile::from_reader` takes anything that implements `Read` and `Seek`, and `read_to` writes an entry out without holding it all in memory:
+
+```rust
+let mut chm = ChmFile::from_reader(std::io::Cursor::new(bytes))?;
+let entry = chm.find("/video.avi")?;
+chm.read_to(&entry, std::fs::File::create("video.avi")?)?;
+```
+
 ## Robustness
 
 CHM archives are untrusted input. Every header field that feeds an allocation, an index, or a divisor is validated before use, so a malformed or hostile file is reported as a `ChmError` rather than panicking or attempting a huge allocation.
