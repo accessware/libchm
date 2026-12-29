@@ -12,8 +12,8 @@ use bitflags::bitflags;
 use crate::{
 	error::{ChmError, Result},
 	format::{
-		ItspHeader, PMGI_HEADER_LEN, PMGL_HEADER_LEN, PmglEntry, parse_pmgi, parse_pmgi_entry, parse_pmgl,
-		parse_pmgl_entry,
+		ItspHeader, PMGI_HEADER_LEN, PMGL_HEADER_LEN, PmglEntry, SPACE_COMPRESSED, parse_pmgi, parse_pmgi_entry,
+		parse_pmgl, parse_pmgl_entry,
 	},
 };
 
@@ -104,7 +104,7 @@ impl Entry {
 	/// Whether this entry is stored compressed inside the `MSCompressed` section.
 	#[must_use]
 	pub const fn is_compressed(&self) -> bool {
-		self.space != 0
+		self.space == SPACE_COMPRESSED
 	}
 
 	/// The selector bits this entry matches.
