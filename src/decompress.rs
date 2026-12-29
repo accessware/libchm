@@ -5,7 +5,7 @@
 //! block *n* means replaying every block since the last reset point; a small cache of
 //! decoded blocks keeps sequential reads from replaying the same work.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 use crate::{
 	error::{ChmError, Result},
@@ -119,6 +119,21 @@ impl Decompressor {
 		})
 	}
 
+	/// A section claiming `count` blocks of `block_len` bytes, with no data behind any of them.
+	#[cfg(test)]
+	pub fn with_empty_blocks(count: usize, block_len: usize) -> Self {
+		Self {
+			cn_abs_start: 0,
+			block_offsets: vec![0; count + 1],
+			block_len,
+			reset_blkcount: 2,
+			lzx: LzxState::new(21).unwrap(),
+			lzx_last_block: None,
+			cache: BlockCache::new(),
+			compressed: Vec::new(),
+		}
+	}
+
 	/// Total uncompressed size of the section, which bounds any valid read.
 	const fn uncompressed_len(&self) -> u64 {
 		// `block_offsets` holds one entry per block plus the end sentinel.
@@ -168,16 +183,19 @@ impl Decompressor {
 		Ok(())
 	}
 
-	/// Read `len` bytes from the compressed address space starting at `start`.
-	pub fn read<R: Read + Seek>(&mut self, reader: &mut R, start: u64, len: u64) -> Result<Vec<u8>> {
+	/// Pass `len` bytes of the compressed address space from `start` on to `sink`, block by block.
+	pub fn read<R: Read + Seek>(
+		&mut self,
+		reader: &mut R,
+		start: u64,
+		len: u64,
+		mut sink: impl FnMut(&[u8]) -> Result<()>,
+	) -> Result<()> {
 		let end = start.checked_add(len).ok_or(ChmError::Overflow)?;
 		if end > self.uncompressed_len() {
 			return Err(ChmError::EntryOutOfBounds);
 		}
 		let block_len = self.block_len as u64;
-		// `len` is only what the archive claims, so grow as blocks decode instead of reserving it,
-		// and report a refused allocation, which would otherwise abort the process.
-		let mut result = Vec::new();
 		let mut pos = start;
 		while pos < end {
 			let block = pos / block_len;
@@ -190,11 +208,10 @@ impl Decompressor {
 				self.decompress_block(reader, block)?;
 			}
 			let data = self.cache.get(block).ok_or(ChmError::NoCompression)?;
-			result.try_reserve(avail).map_err(io::Error::from)?;
-			result.extend_from_slice(&data[offset..offset + avail]);
+			sink(&data[offset..offset + avail])?;
 			pos += avail as u64;
 		}
-		Ok(result)
+		Ok(())
 	}
 }
 
@@ -303,6 +320,15 @@ mod tests {
 		}
 	}
 
+	fn read(decomp: &mut Decompressor, archive: &mut Cursor<Vec<u8>>, start: u64, len: u64) -> Result<Vec<u8>> {
+		let mut out = Vec::new();
+		decomp.read(archive, start, len, |chunk| {
+			out.extend_from_slice(chunk);
+			Ok(())
+		})?;
+		Ok(out)
+	}
+
 	#[test]
 	fn a_failed_read_does_not_disturb_the_next_one() {
 		// One stored LZX block spanning two frames: no Intel header, block type 3, length 0x10000,
@@ -319,16 +345,10 @@ mod tests {
 		let archive = &mut Cursor::new(stream);
 		let mut decomp = decompressor(vec![0, second, bad, end, end], FRAME, 16);
 		let frame = FRAME as u64;
-		assert_eq!(decomp.read(archive, 0, 4).unwrap(), b"aaaa");
-		assert!(decomp.read(archive, 2 * frame, 4).is_err());
-		assert_eq!(decomp.read(archive, frame, 4).unwrap(), b"bbbb");
-	}
-
-	#[test]
-	fn a_claimed_length_is_not_reserved_up_front() {
-		// Half a million empty 2 MiB blocks claim 1 TiB. Reserving that would abort the process
-		// rather than return, so the first block must be what fails.
-		let mut decomp = decompressor(vec![0; (1 << 19) + 1], 1 << 21, 21);
-		assert!(matches!(decomp.read(&mut Cursor::new([]), 0, 1 << 40), Err(ChmError::Lzx(_))));
+		assert_eq!(read(&mut decomp, archive, 0, 4).unwrap(), b"aaaa");
+		assert!(read(&mut decomp, archive, 2 * frame, 4).is_err());
+		assert_eq!(read(&mut decomp, archive, frame, 4).unwrap(), b"bbbb");
+		// And a read may cross from one block to the next.
+		assert_eq!(read(&mut decomp, archive, frame - 2, 4).unwrap(), b"aabb");
 	}
 }
