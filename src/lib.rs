@@ -39,12 +39,19 @@
 //! # }
 //! ```
 //!
+//! # Title and language
+//!
+//! [`ChmFile::system`] gives the archive's title, language, first page and contents file. The
+//! text among those is in the code page of that language. Enable the `encoding_rs` feature to
+//! have it decoded, and to get that code page for decoding pages with.
+//!
 //! # Robustness
 //!
 //! Archives are untrusted input. Every header field that feeds an allocation, an index,
 //! or a divisor is validated before use, and malformed files are reported as a
 //! [`ChmError`] rather than causing a panic.
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 
 mod chm;
@@ -53,7 +60,9 @@ mod directory;
 mod error;
 mod format;
 mod lzx;
+mod system;
 
 pub use chm::ChmFile;
 pub use directory::{Entry, EntryCategory, EntryKind, EntrySel};
 pub use error::{ChmError, LzxError, Result};
+pub use system::SystemInfo;

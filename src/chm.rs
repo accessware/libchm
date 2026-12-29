@@ -15,6 +15,7 @@ use crate::{
 		ITSF_V2_LEN, ITSF_V3_LEN, ITSP_V1_LEN, ItsfHeader, LZXC_MIN_LEN, LZXC_RESET_TABLE_LEN, SPACE_COMPRESSED,
 		SPACE_UNCOMPRESSED, parse_itsf, parse_itsp, parse_lzxc_control_data, parse_lzxc_reset_table,
 	},
+	system::SystemInfo,
 };
 
 // Metadata paths for the MSCompressed section
@@ -236,6 +237,16 @@ impl<R: Read + Seek> ChmFile<R> {
 	/// Returns an error if the directory structure cannot be read.
 	pub fn entries_in(&mut self, dir: &str, sel: EntrySel) -> Result<Vec<Entry>> {
 		self.directory.enumerate(&mut self.reader, Some(dir), sel)
+	}
+
+	/// Read what the archive says about itself, such as its title and language.
+	///
+	/// # Errors
+	///
+	/// Returns [`ChmError::NotFound`] if the archive has no `/#SYSTEM` file, or any error
+	/// [`ChmFile::read`] would return.
+	pub fn system(&mut self) -> Result<SystemInfo> {
+		Ok(SystemInfo::parse(&self.read_path("/#SYSTEM")?))
 	}
 
 	/// Whether the archive has an `MSCompressed` section.

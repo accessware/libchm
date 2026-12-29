@@ -15,7 +15,12 @@ exclude = [".claude/", "prek.toml", "rustfmt.toml"]
 
 [dependencies]
 bitflags = "2.13.2"
+encoding_rs = { version = "0.8.35", optional = true }
 thiserror = "2.0.27"
+
+[features]
+# Decode the text in `SystemInfo`, which is in a legacy code page.
+encoding_rs = ["dep:encoding_rs"]
 
 [lints.rust]
 missing_docs = "warn"
