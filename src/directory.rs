@@ -29,7 +29,7 @@ bitflags! {
 	/// A selector must name both a category (`NORMAL`, `SPECIAL`, `META`) and a kind
 	/// (`FILES`, `DIRS`) for an entry to match, so `NORMAL | FILES` yields ordinary
 	/// files while `NORMAL` alone yields nothing.
-	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 	pub struct EntrySel: u8 {
 		/// Paths starting with `/` but not `/#` or `/$`.
 		const NORMAL  = 0x01;
@@ -47,7 +47,7 @@ bitflags! {
 }
 
 /// Whether an [`Entry`] is a file or a directory, based on whether its path ends with `/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryKind {
 	/// A regular file entry.
 	File,
@@ -56,7 +56,7 @@ pub enum EntryKind {
 }
 
 /// Which part of the CHM namespace an [`Entry`] belongs to, based on its path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntryCategory {
 	/// A user-visible entry: path starts with `/` but not `/#` or `/$`.
 	Normal,
@@ -67,19 +67,17 @@ pub enum EntryCategory {
 }
 
 /// A single entry in a CHM archive's directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It borrows nothing, so it can be kept, sent to another thread, or read through another
+/// [`ChmFile`](crate::ChmFile) opened on the same archive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Entry {
-	/// The entry's path within the archive, as stored in the directory. Anything in it that is not
-	/// UTF-8 is replaced with U+FFFD.
-	pub path: String,
-	/// The entry's uncompressed length in bytes.
-	pub length: u64,
+	pub(crate) path: String,
+	pub(crate) length: u64,
 	pub(crate) start: u64,
 	pub(crate) space: u8,
-	/// Whether this entry is a file or a directory.
-	pub kind: EntryKind,
-	/// Which part of the namespace this entry belongs to.
-	pub category: EntryCategory,
+	kind: EntryKind,
+	category: EntryCategory,
 }
 
 impl Entry {
@@ -87,6 +85,40 @@ impl Entry {
 		let kind = classify_kind(&e.path);
 		let category = classify_category(&e.path);
 		Self { path: e.path, length: e.length, start: e.start, space: e.space, kind, category }
+	}
+
+	/// The entry's path within the archive, as stored in the directory. Anything in it that is not
+	/// UTF-8 is replaced with U+FFFD.
+	#[must_use]
+	pub fn path(&self) -> &str {
+		&self.path
+	}
+
+	/// Take the entry's path, avoiding a copy when the rest of the entry is no longer needed.
+	#[must_use]
+	pub fn into_path(self) -> String {
+		self.path
+	}
+
+	/// The entry's uncompressed length in bytes, as the archive states it.
+	///
+	/// This is not checked against the data until the entry is read, so do not allocate by it
+	/// when the archive is untrusted.
+	#[must_use]
+	pub const fn length(&self) -> u64 {
+		self.length
+	}
+
+	/// Whether this entry is a file or a directory.
+	#[must_use]
+	pub const fn kind(&self) -> EntryKind {
+		self.kind
+	}
+
+	/// Which part of the namespace this entry belongs to.
+	#[must_use]
+	pub const fn category(&self) -> EntryCategory {
+		self.category
 	}
 
 	/// Whether this entry is a directory.

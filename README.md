@@ -18,7 +18,7 @@ use libchm::{ChmFile, EntrySel};
 fn main() -> libchm::Result<()> {
     let mut chm = ChmFile::open("docs.chm")?;
     for entry in chm.entries(EntrySel::ALL)? {
-        println!("{}", entry.path);
+        println!("{}", entry.path());
     }
     let bytes = chm.read_path("/index.html")?;
     println!("index size: {}", bytes.len());
@@ -32,7 +32,7 @@ Use `find` and `read` separately when you want the entry's metadata before readi
 
 ```rust
 let entry = chm.find("/index.html")?;
-println!("{} is {} bytes", entry.path, entry.length);
+println!("{} is {} bytes", entry.path(), entry.length());
 let bytes = chm.read(&entry)?;
 ```
 
