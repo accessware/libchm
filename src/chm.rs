@@ -3,7 +3,7 @@
 use std::{
 	fmt,
 	fs::File,
-	io::{Read, Seek, SeekFrom},
+	io::{self, Read, Seek, SeekFrom, Write},
 	path::Path,
 };
 
@@ -22,6 +22,9 @@ const PATH_RESET_TABLE: &str =
 	"::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable";
 const PATH_CONTROL_DATA: &str = "::DataSpace/Storage/MSCompressed/ControlData";
 const PATH_CONTENT: &str = "::DataSpace/Storage/MSCompressed/Content";
+
+/// How much of an uncompressed entry to read at a time.
+const COPY_LEN: usize = 0x1_0000;
 
 /// A parsed CHM archive that supports entry lookup, enumeration, and reading.
 ///
@@ -148,27 +151,58 @@ impl<R: Read + Seek> ChmFile<R> {
 	///
 	/// Returns an error if the entry is compressed and compression is unavailable, or if an I/O or decompression error occurs.
 	pub fn read(&mut self, entry: &Entry) -> Result<Vec<u8>> {
+		// The length is only what the archive claims, so grow as data arrives instead of reserving
+		// it, and report a refused allocation, which would otherwise abort the process.
+		let mut contents = Vec::new();
+		self.read_chunks(entry, |chunk| {
+			contents.try_reserve(chunk.len()).map_err(io::Error::from)?;
+			contents.extend_from_slice(chunk);
+			Ok(())
+		})?;
+		Ok(contents)
+	}
+
+	/// Pass an entry's contents to `sink`, a piece at a time and in order.
+	fn read_chunks(&mut self, entry: &Entry, mut sink: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
 		if entry.length == 0 {
-			return Ok(Vec::new());
+			return Ok(());
 		}
 		match entry.space {
 			SPACE_UNCOMPRESSED => {
 				let offset = self.data_offset.checked_add(entry.start).ok_or(ChmError::Overflow)?;
 				let end = offset.checked_add(entry.length).ok_or(ChmError::Overflow)?;
-				// Check before allocating, so a corrupt length cannot request a huge buffer
-				// that the read would only then fail to fill.
 				if end > self.len {
 					return Err(ChmError::EntryOutOfBounds);
 				}
-				let len = usize::try_from(entry.length).map_err(|_| ChmError::Overflow)?;
-				read_at(&mut self.reader, offset, len)
+				self.reader.seek(SeekFrom::Start(offset))?;
+				let mut remaining = entry.length;
+				let mut buf = vec![0u8; usize::try_from(remaining).map_or(COPY_LEN, |len| len.min(COPY_LEN))];
+				while remaining > 0 {
+					let len = usize::try_from(remaining).map_or(buf.len(), |len| len.min(buf.len()));
+					self.reader.read_exact(&mut buf[..len])?;
+					sink(&buf[..len])?;
+					remaining -= len as u64;
+				}
+				Ok(())
 			}
 			SPACE_COMPRESSED => {
 				let decomp = self.decompressor.as_mut().ok_or(ChmError::NoCompression)?;
-				decomp.read(&mut self.reader, entry.start, entry.length)
+				decomp.read(&mut self.reader, entry.start, entry.length, sink)
 			}
 			space => Err(ChmError::UnknownSection(space)),
 		}
+	}
+
+	/// Write an entry's contents to `writer` as they are read, without holding them all in
+	/// memory. Returns how many bytes that was, which is the entry's length.
+	///
+	/// # Errors
+	///
+	/// Returns any error [`ChmFile::read`] would return, or an error from `writer`. By then,
+	/// part of the entry may have been written.
+	pub fn read_to(&mut self, entry: &Entry, mut writer: impl Write) -> Result<u64> {
+		self.read_chunks(entry, |chunk| Ok(writer.write_all(chunk)?))?;
+		Ok(entry.length)
 	}
 
 	/// Look up `path` and read its contents in one step.
@@ -371,5 +405,35 @@ mod tests {
 		assert!(matches!(chm.read(&entry), Err(ChmError::EntryOutOfBounds)));
 		entry.space = 2;
 		assert!(matches!(chm.read(&entry), Err(ChmError::UnknownSection(2))));
+	}
+
+	#[test]
+	fn read_and_read_to_give_the_same_bytes() {
+		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
+		let mut bytes = control_entries_only(1, len, CONTROL_DATA_AT, CONTENT_AT);
+		// Enough data after the archive proper for an entry that takes several pieces to copy.
+		bytes.extend((0..COPY_LEN * 2 + 5).map(|i| i as u8));
+		let mut chm = ChmFile::from_reader(Cursor::new(&bytes)).unwrap();
+		let mut entry = chm.find(PATH_CONTROL_DATA).unwrap();
+		entry.start = CONTENT_AT;
+		entry.length = (COPY_LEN * 2 + 5) as u64;
+		let contents = chm.read(&entry).unwrap();
+		assert_eq!(contents, bytes[bytes.len() - contents.len()..]);
+		let mut written = Vec::new();
+		assert_eq!(chm.read_to(&entry, &mut written).unwrap(), entry.length);
+		assert_eq!(written, contents);
+	}
+
+	#[test]
+	fn a_claimed_length_is_not_reserved_up_front() {
+		// Half a million empty 2 MiB blocks claim 1 TiB. Reserving that would abort the process
+		// rather than return, so the first block must be what fails.
+		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
+		let mut chm =
+			ChmFile::from_reader(Cursor::new(control_entries_only(1, len, CONTROL_DATA_AT, CONTENT_AT))).unwrap();
+		chm.decompressor = Some(Decompressor::with_empty_blocks(1 << 19, 1 << 21));
+		let mut entry = chm.find(PATH_CONTROL_DATA).unwrap();
+		(entry.space, entry.start, entry.length) = (SPACE_COMPRESSED, 0, 1 << 40);
+		assert!(matches!(chm.read(&entry), Err(ChmError::Lzx(_))));
 	}
 }
