@@ -10,7 +10,7 @@
 //! # fn main() -> libchm::Result<()> {
 //! let mut chm = ChmFile::open("docs.chm")?;
 //! for entry in chm.entries(EntrySel::ALL)? {
-//!     println!("{}", entry.path);
+//!     println!("{}", entry.path());
 //! }
 //! let bytes = chm.read_path("/index.html")?;
 //! println!("index size: {}", bytes.len());
