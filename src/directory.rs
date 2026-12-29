@@ -26,9 +26,10 @@ const MAX_INDEX_DEPTH: u32 = 64;
 bitflags! {
 	/// Filter flags for CHM entry enumeration.
 	///
-	/// A selector must name both a category (`NORMAL`, `SPECIAL`, `META`) and a kind
-	/// (`FILES`, `DIRS`) for an entry to match, so `NORMAL | FILES` yields ordinary
-	/// files while `NORMAL` alone yields nothing.
+	/// `NORMAL`, `SPECIAL` and `META` select by category, `FILES` and `DIRS` by kind. Flags of
+	/// one sort widen the selection and the two sorts narrow each other, so `NORMAL | FILES`
+	/// is ordinary files. Naming no flag of a sort leaves it open: `NORMAL` alone is ordinary
+	/// files and directories, and an empty selector is everything.
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 	pub struct EntrySel: u8 {
 		/// Paths starting with `/` but not `/#` or `/$`.
@@ -78,6 +79,19 @@ pub struct Entry {
 	pub(crate) space: u8,
 	kind: EntryKind,
 	category: EntryCategory,
+}
+
+impl EntrySel {
+	const CATEGORIES: Self = Self::NORMAL.union(Self::SPECIAL).union(Self::META);
+	const KINDS: Self = Self::FILES.union(Self::DIRS);
+
+	/// Whether `entry` is one this selects.
+	#[must_use]
+	pub const fn matches(self, entry: &Entry) -> bool {
+		let bits = entry.sel_bits();
+		(self.intersects(bits.intersection(Self::CATEGORIES)) || !self.intersects(Self::CATEGORIES))
+			&& (self.intersects(bits.intersection(Self::KINDS)) || !self.intersects(Self::KINDS))
+	}
 }
 
 impl Entry {
@@ -140,7 +154,7 @@ impl Entry {
 	}
 
 	/// The selector bits this entry matches.
-	fn sel_bits(&self) -> EntrySel {
+	const fn sel_bits(&self) -> EntrySel {
 		let kind_bit = match self.kind {
 			EntryKind::File => EntrySel::FILES,
 			EntryKind::Dir => EntrySel::DIRS,
@@ -150,7 +164,7 @@ impl Entry {
 			EntryCategory::Special => EntrySel::SPECIAL,
 			EntryCategory::Meta => EntrySel::META,
 		};
-		kind_bit | cat_bit
+		kind_bit.union(cat_bit)
 	}
 }
 
@@ -315,7 +329,7 @@ impl Directory {
 					continue;
 				}
 				let entry = Entry::from_pmgl(pmgl_entry);
-				if sel.contains(entry.sel_bits()) {
+				if sel.matches(&entry) {
 					entries.push(entry);
 				}
 			}
@@ -425,15 +439,17 @@ mod tests {
 	}
 
 	#[test]
-	fn selector_requires_both_a_category_and_a_kind() {
+	fn a_selector_narrows_only_by_what_it_names() {
 		let file = entry("/index.html");
-		assert!(EntrySel::ALL.contains(file.sel_bits()));
-		assert!((EntrySel::NORMAL | EntrySel::FILES).contains(file.sel_bits()));
-		// A category with no kind (or vice versa) matches nothing.
-		assert!(!EntrySel::NORMAL.contains(file.sel_bits()));
-		assert!(!EntrySel::FILES.contains(file.sel_bits()));
-		// Wrong kind, right category.
-		assert!(!(EntrySel::NORMAL | EntrySel::DIRS).contains(file.sel_bits()));
+		let dir = entry("/images/");
+		let special = entry("/#SYSTEM");
+		let selected = |sel: EntrySel| [&file, &dir, &special].map(|entry| sel.matches(entry));
+		assert_eq!(selected(EntrySel::ALL), [true, true, true]);
+		assert_eq!(selected(EntrySel::empty()), [true, true, true]);
+		assert_eq!(selected(EntrySel::NORMAL), [true, true, false]);
+		assert_eq!(selected(EntrySel::FILES), [true, false, true]);
+		assert_eq!(selected(EntrySel::NORMAL | EntrySel::FILES), [true, false, false]);
+		assert_eq!(selected(EntrySel::NORMAL | EntrySel::SPECIAL | EntrySel::DIRS), [false, true, false]);
 	}
 
 	#[test]

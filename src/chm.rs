@@ -191,13 +191,17 @@ impl<R: Read + Seek> ChmFile<R> {
 		self.directory.enumerate(&mut self.reader, None, sel)
 	}
 
-	/// Enumerate entries whose path starts with `prefix`, matching `sel`.
+	/// Enumerate the entries of the directory `dir` and everything below it, matching `sel`.
+	///
+	/// `/images` and `/images/` mean the same, and include the entry of the directory itself if
+	/// the archive has one. A partial name such as `/ima` matches nothing, and an empty `dir`
+	/// matches everything.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the directory structure cannot be read.
-	pub fn entries_in(&mut self, prefix: &str, sel: EntrySel) -> Result<Vec<Entry>> {
-		self.directory.enumerate(&mut self.reader, Some(prefix), sel)
+	pub fn entries_in(&mut self, dir: &str, sel: EntrySel) -> Result<Vec<Entry>> {
+		self.directory.enumerate(&mut self.reader, Some(dir), sel)
 	}
 
 	/// Whether the archive has an `MSCompressed` section.
