@@ -17,6 +17,11 @@ pub const LZXC_RESET_TABLE_LEN: usize = 0x28;
 pub const LZXC_MIN_LEN: usize = 0x18;
 pub const MAX_PATH_LEN: usize = 512;
 
+/// The uncompressed section, in which an entry's offset is a plain file offset.
+pub const SPACE_UNCOMPRESSED: u8 = 0;
+/// The `MSCompressed` section, in which an entry's offset is an LZX stream offset.
+pub const SPACE_COMPRESSED: u8 = 1;
+
 /// Upper bound accepted for the ITSP directory block size.
 ///
 /// Real files always use 0x1000. The cap exists so a corrupt header cannot make us

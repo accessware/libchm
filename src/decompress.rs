@@ -172,7 +172,7 @@ impl Decompressor {
 	pub fn read<R: Read + Seek>(&mut self, reader: &mut R, start: u64, len: u64) -> Result<Vec<u8>> {
 		let end = start.checked_add(len).ok_or(ChmError::Overflow)?;
 		if end > self.uncompressed_len() {
-			return Err(ChmError::BadResetTable);
+			return Err(ChmError::EntryOutOfBounds);
 		}
 		let block_len = self.block_len as u64;
 		// `len` is only what the archive claims, so grow as blocks decode instead of reserving it,

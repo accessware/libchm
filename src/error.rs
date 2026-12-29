@@ -1,11 +1,12 @@
 //! Error types returned by this crate.
 
-use std::{io, result, string};
+use std::{io, result};
 
 use thiserror::Error;
 
 /// The error type for all fallible operations in this crate.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ChmError {
 	/// An underlying I/O operation failed.
 	#[error("I/O error: {0}")]
@@ -31,6 +32,12 @@ pub enum ChmError {
 	/// No entry exists at the requested path.
 	#[error("entry not found: {0}")]
 	NotFound(String),
+	/// An entry's stored position and length do not fit inside the archive.
+	#[error("entry lies outside the archive")]
+	EntryOutOfBounds,
+	/// An entry is stored in a content section other than the two this crate knows, the uncompressed one and `MSCompressed`.
+	#[error("entry is stored in unknown content section {0}")]
+	UnknownSection(u8),
 	/// The entry is compressed, but the file has no `MSCompressed` section to decompress it with.
 	#[error("compressed data unavailable (file has no MSCompressed section)")]
 	NoCompression,
@@ -40,11 +47,6 @@ pub enum ChmError {
 	/// An entry path exceeds the maximum length allowed in a CHM directory entry (512 bytes).
 	#[error("entry path exceeds maximum length")]
 	PathTooLong,
-	/// An entry path is not valid UTF-8.
-	///
-	/// No longer returned: such a path is decoded with replacement characters instead.
-	#[error("invalid UTF-8 in entry path")]
-	Utf8(#[from] string::FromUtf8Error),
 	/// A block/offset calculation would overflow the target integer type.
 	#[error("integer overflow in block/offset calculation")]
 	Overflow,
@@ -55,6 +57,7 @@ pub type Result<T> = result::Result<T, ChmError>;
 
 /// Errors specific to LZX decompression.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum LzxError {
 	/// The compressed stream contains illegal data (e.g. an out-of-range Huffman code).
 	#[error("illegal data in LZX stream")]
