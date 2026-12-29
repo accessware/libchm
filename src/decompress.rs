@@ -129,7 +129,7 @@ impl Decompressor {
 		(self.block_offsets.len() as u64 - 1) * self.block_len as u64
 	}
 
-	/// Read and decode one block, appending it to the cache.
+	/// Read and decode one block, adding it to the cache.
 	fn decode_one(&mut self, file: &mut File, block: u64) -> Result<()> {
 		let idx = usize::try_from(block).map_err(|_| ChmError::Overflow)?;
 		let (Some(&start), Some(&end)) = (self.block_offsets.get(idx), self.block_offsets.get(idx + 1)) else {
@@ -159,6 +159,9 @@ impl Decompressor {
 			_ => window_start,
 		};
 		for b in start..=block {
+			// A failure leaves the LZX state partway through this block, so nothing may resume from
+			// it. `decode_one` sets this again once the block is decoded.
+			self.lzx_last_block = None;
 			if b.is_multiple_of(self.reset_blkcount) {
 				self.lzx.reset();
 			}
@@ -282,5 +285,53 @@ mod tests {
 		for i in 0..CACHE_SLOTS as u64 {
 			assert_eq!(cache.get(i), Some(&[i as u8][..]));
 		}
+	}
+
+	const FRAME: usize = 0x8000;
+
+	/// Write `bytes` to a temporary file and hand it to `check`, since that is what the decompressor reads.
+	fn with_file<T>(test: &str, bytes: &[u8], check: impl FnOnce(&mut File) -> T) -> T {
+		let path = std::env::temp_dir().join(format!("libchm-{test}-{}.bin", std::process::id()));
+		std::fs::write(&path, bytes).unwrap();
+		let mut file = File::open(&path).unwrap();
+		let result = check(&mut file);
+		drop(file);
+		std::fs::remove_file(&path).unwrap();
+		result
+	}
+
+	fn decompressor(block_offsets: Vec<u64>, block_len: usize, window_bits: u8) -> Decompressor {
+		Decompressor {
+			cn_abs_start: 0,
+			block_offsets,
+			block_len,
+			reset_blkcount: 2,
+			lzx: LzxState::new(window_bits).unwrap(),
+			lzx_last_block: None,
+			cache: BlockCache::new(),
+			compressed: Vec::new(),
+		}
+	}
+
+	#[test]
+	fn a_failed_read_does_not_disturb_the_next_one() {
+		// One stored LZX block spanning two frames: no Intel header, block type 3, length 0x10000,
+		// then the three match offsets. The second frame is raw data with no header of its own.
+		let mut stream = vec![0x10, 0x30, 0x00, 0x00];
+		stream.extend_from_slice(&[1u32.to_le_bytes(); 3].concat());
+		stream.resize(stream.len() + FRAME, b'a');
+		let second = stream.len() as u64;
+		stream.resize(stream.len() + FRAME, b'b');
+		// The next reset window holds block type 0, which does not exist.
+		let bad = stream.len() as u64;
+		stream.extend_from_slice(&[0; 32]);
+		let end = stream.len() as u64;
+		with_file("failed-read", &stream, |file| {
+			let mut decomp = decompressor(vec![0, second, bad, end, end], FRAME, 16);
+			let frame = FRAME as u64;
+			assert_eq!(decomp.read(file, 0, 4).unwrap(), b"aaaa");
+			assert!(decomp.read(file, 2 * frame, 4).is_err());
+			assert_eq!(decomp.read(file, frame, 4).unwrap(), b"bbbb");
+		});
 	}
 }
