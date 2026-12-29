@@ -436,4 +436,13 @@ mod tests {
 		(entry.space, entry.start, entry.length) = (SPACE_COMPRESSED, 0, 1 << 40);
 		assert!(matches!(chm.read(&entry), Err(ChmError::Lzx(_))));
 	}
+
+	#[test]
+	fn blocks_that_are_not_one_frame_long_are_refused() {
+		let len = (LZXC_RESET_TABLE_LEN + 8) as u64;
+		let mut bytes = control_entries_only(1, len, CONTROL_DATA_AT, CONTENT_AT);
+		let block_len = bytes.len() - 8 - LZXC_RESET_TABLE_LEN + 0x20;
+		bytes[block_len..block_len + 8].copy_from_slice(&0x1_0000u64.to_le_bytes());
+		assert!(matches!(ChmFile::from_reader(Cursor::new(bytes)), Err(ChmError::BadResetTable)));
+	}
 }
