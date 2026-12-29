@@ -7,7 +7,7 @@
 
 use std::{
 	fs::File,
-	io::{Read, Seek, SeekFrom},
+	io::{self, Read, Seek, SeekFrom},
 };
 
 use crate::{
@@ -179,7 +179,9 @@ impl Decompressor {
 			return Err(ChmError::BadResetTable);
 		}
 		let block_len = self.block_len as u64;
-		let mut result = Vec::with_capacity(usize::try_from(len).map_err(|_| ChmError::Overflow)?);
+		// `len` is only what the archive claims, so grow as blocks decode instead of reserving it,
+		// and report a refused allocation, which would otherwise abort the process.
+		let mut result = Vec::new();
 		let mut pos = start;
 		while pos < end {
 			let block = pos / block_len;
@@ -192,6 +194,7 @@ impl Decompressor {
 				self.decompress_block(file, block)?;
 			}
 			let data = self.cache.get(block).ok_or(ChmError::NoCompression)?;
+			result.try_reserve(avail).map_err(io::Error::from)?;
 			result.extend_from_slice(&data[offset..offset + avail]);
 			pos += avail as u64;
 		}
@@ -332,6 +335,16 @@ mod tests {
 			assert_eq!(decomp.read(file, 0, 4).unwrap(), b"aaaa");
 			assert!(decomp.read(file, 2 * frame, 4).is_err());
 			assert_eq!(decomp.read(file, frame, 4).unwrap(), b"bbbb");
+		});
+	}
+
+	#[test]
+	fn a_claimed_length_is_not_reserved_up_front() {
+		// Half a million empty 2 MiB blocks claim 1 TiB. Reserving that would abort the process
+		// rather than return, so the first block must be what fails.
+		let mut decomp = decompressor(vec![0; (1 << 19) + 1], 1 << 21, 21);
+		with_file("claimed-length", &[], |file| {
+			assert!(matches!(decomp.read(file, 0, 1 << 40), Err(ChmError::Lzx(_))));
 		});
 	}
 }
