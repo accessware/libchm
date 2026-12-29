@@ -9,6 +9,9 @@ use std::mem;
 
 use crate::error::LzxError;
 
+/// How much each call to [`LzxState::decompress`] produces.
+pub const LZX_FRAME_LEN: usize = 0x8000;
+
 const LZX_MIN_MATCH: usize = 2;
 const LZX_NUM_CHARS: usize = 256;
 const LZX_PRETREE_NUM_ELEMENTS: usize = 20;

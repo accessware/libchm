@@ -10,7 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 use crate::{
 	error::{ChmError, Result},
 	format::{LzxcControlData, LzxcResetTable},
-	lzx::LzxState,
+	lzx::{LZX_FRAME_LEN, LzxState},
 };
 
 /// Number of decoded blocks kept around, indexed directly by `block % CACHE_SLOTS`.
@@ -54,7 +54,7 @@ pub struct Decompressor {
 	/// Compressed start offset of every block, plus a final entry for the stream end, so
 	/// block `n` spans `block_offsets[n]..block_offsets[n + 1]`.
 	block_offsets: Vec<u64>,
-	/// Uncompressed size of every block but (possibly) the last.
+	/// Uncompressed size of every block, which is [`LZX_FRAME_LEN`] outside tests.
 	block_len: usize,
 	/// Number of blocks between LZX resets.
 	reset_blkcount: u64,
@@ -93,10 +93,9 @@ impl Decompressor {
 	) -> Result<Self> {
 		// `window_size` is a validated power of two, so this is its log2.
 		let window_bits = u8::try_from(ctl.window_size.trailing_zeros()).map_err(|_| ChmError::BadLzxc)?;
-		// A block is one LZX frame, which must fit inside the window for the frame copy
-		// at the end of each `decompress` call to be meaningful.
-		let block_len = usize::try_from(reset_table.block_len).map_err(|_| ChmError::Overflow)?;
-		if reset_table.block_len > u64::from(ctl.window_size) {
+		// A block is one LZX frame, whose size is fixed. The Intel call transform relies on it too:
+		// it stops after so many frames, before positions in the stream outgrow an `i32`.
+		if reset_table.block_len != LZX_FRAME_LEN as u64 {
 			return Err(ChmError::BadResetTable);
 		}
 		let reset_blkcount = blocks_between_resets(ctl.reset_interval, reset_table.block_len)?;
@@ -110,7 +109,7 @@ impl Decompressor {
 		Ok(Self {
 			cn_abs_start,
 			block_offsets,
-			block_len,
+			block_len: LZX_FRAME_LEN,
 			reset_blkcount,
 			lzx: LzxState::new(window_bits)?,
 			lzx_last_block: None,
@@ -305,8 +304,6 @@ mod tests {
 		}
 	}
 
-	const FRAME: usize = 0x8000;
-
 	fn decompressor(block_offsets: Vec<u64>, block_len: usize, window_bits: u8) -> Decompressor {
 		Decompressor {
 			cn_abs_start: 0,
@@ -335,16 +332,16 @@ mod tests {
 		// then the three match offsets. The second frame is raw data with no header of its own.
 		let mut stream = vec![0x10, 0x30, 0x00, 0x00];
 		stream.extend_from_slice(&[1u32.to_le_bytes(); 3].concat());
-		stream.resize(stream.len() + FRAME, b'a');
+		stream.resize(stream.len() + LZX_FRAME_LEN, b'a');
 		let second = stream.len() as u64;
-		stream.resize(stream.len() + FRAME, b'b');
+		stream.resize(stream.len() + LZX_FRAME_LEN, b'b');
 		// The next reset window holds block type 0, which does not exist.
 		let bad = stream.len() as u64;
 		stream.extend_from_slice(&[0; 32]);
 		let end = stream.len() as u64;
 		let archive = &mut Cursor::new(stream);
-		let mut decomp = decompressor(vec![0, second, bad, end, end], FRAME, 16);
-		let frame = FRAME as u64;
+		let mut decomp = decompressor(vec![0, second, bad, end, end], LZX_FRAME_LEN, 16);
+		let frame = LZX_FRAME_LEN as u64;
 		assert_eq!(read(&mut decomp, archive, 0, 4).unwrap(), b"aaaa");
 		assert!(read(&mut decomp, archive, 2 * frame, 4).is_err());
 		assert_eq!(read(&mut decomp, archive, frame, 4).unwrap(), b"bbbb");
